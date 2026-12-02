@@ -893,7 +893,7 @@ static void p5_observe(P5Map* map, const Snapshot* root, P5Memory* memory, int v
         int changed = root->key_owner != memory->observed.key_owner ||
             (root->key_owner < 0 && !p5_same(root->key, memory->observed.key));
         int progress = changed;
-        for (i = 0; i < PLAYER_COUNT; ++i)if (i != root->self && root->players[i].hp < memory->observed.players[i].hp)progress = 1;
+        /* [P11] 남이 맞은 것은 내 진척이 아니다(6인 난전에서 정체 카운트가 계속 0으로 되돌아가던 문제) */
         /* A return from B to A is not new progress if A was already reached. */
         if (changed || metric < memory->best_distance) { memory->best_distance = metric; progress = 1; }
         if (progress)memory->stagnation = 0; else if (memory->stagnation < 10000)++memory->stagnation;
@@ -2181,6 +2181,155 @@ p7_carrier_done:;
 #endif
 }
 
+/* ======================================================================
+ * [P11] 추격 판단 / 열쇠 소지 전진 (시뮬레이션 분석 후 추가)
+ * - 상대가 열쇠를 들었을 때: 내가 앞질러 막을 칸이 있으면 그쪽으로,
+ *   나는 못 막지만 막아 줄 다른 플레이어가 있으면 충돌 지점 근처로 따라가 어부지리,
+ *   아무도 못 막으면 추격을 포기하고 열쇠 시작점 옆에서 다음 열쇠를 기다린다.
+ * - 열쇠를 들고 HP 1이면 왕복하지 않고 출구 최단경로로 계속 전진한다.
+ * ====================================================================== */
+static int p5x_walkable(const Snapshot* s, Position p)
+{
+    return p5_inside(s, p) && s->terrain[p.y][p.x] != '#' && s->terrain[p.y][p.x] != 'E';
+}
+
+/* 이번 턴에 p를 공격할 수 있는(체비셰프 1, 충전>0, 비소유자) 상대 수 */
+static int p5x_threat(const Snapshot* s, Position p, int ignore)
+{
+    int i, n = 0;
+    for (i = 0; i < PLAYER_COUNT; ++i) {
+        const PlayerState* q = &s->players[i];
+        if (i == s->self || i == ignore || q->hp <= 0 || q->rank || i == s->key_owner || q->attack_charge <= 0) continue;
+        if (abs(q->pos.x - p.x) <= 2 && abs(q->pos.y - p.y) <= 2) n += (abs(q->pos.x - p.x) <= 1 && abs(q->pos.y - p.y) <= 1) ? 3 : 1;
+    }
+    return n;
+}
+
+/* who가 소유자 carrier의 출구 최단경로를 먼저 막을 수 있는가.
+   X: 소유자 경로 위 칸, Y: X 또는 X 옆(공격 위치). who가 Y에 X 도착 1턴 전까지 가면 성공. */
+static int p5x_intercept(P5Map* map, const Snapshot* s, int who, int carrier, Position* outY, Position* outX)
+{
+    const int* dc = p5_distances(map, s->players[carrier].pos, 1);
+    const int* de = p5_distances(map, s->exit, 1);
+    const int* dw = p5_distances(map, s->players[who].pos, 0);
+    int total = dc[s->exit.y * s->size + s->exit.x], x, y, d, best_t = 100000, best_slack = -1, found = 0;
+    if (total >= P5_INF) return 0;
+    for (y = 0; y < s->size; ++y) for (x = 0; x < s->size; ++x) {
+        int idx = y * s->size + x, tx;
+        Position X = { x, y };
+        if (!p5x_walkable(s, X) || dc[idx] >= P5_INF || de[idx] >= P5_INF || dc[idx] + de[idx] != total || dc[idx] < 1) continue;
+        tx = dc[idx];
+        for (d = -1; d < 4; ++d) {
+            Position Y = X; int t, slack;
+            if (d >= 0) { Y.x += p5_dx[d]; Y.y += p5_dy[d]; }
+            if (!p5x_walkable(s, Y)) continue;
+            t = dw[Y.y * s->size + Y.x]; if (t >= P5_INF) continue;
+            slack = tx - 1 - t;
+            if (slack < 0) continue;
+            if (t < best_t || (t == best_t && slack > best_slack)) { best_t = t; best_slack = slack; *outY = Y; *outX = X; found = 1; }
+        }
+    }
+    return found;
+}
+
+/* target으로 한 걸음. 이미 도착이면 -2, 갈 수 없으면 -1 */
+static int p5x_step_toward(P5Map* map, const Snapshot* s, Position target)
+{
+    Position me = s->players[s->self].pos; int d, best = -1, bt = 1000000;
+    const int* dt = p5_distances(map, target, 0);
+    int here = dt[me.y * s->size + me.x];
+    if (p5_same(me, target)) return -2;
+    for (d = 0; d < 4; ++d) {
+        Position n = { me.x + p5_dx[d], me.y + p5_dy[d] }; int v;
+        if (!p5x_walkable(s, n) || p5x_occupied(s, n)) continue;
+        if (dt[n.y * s->size + n.x] >= here) continue;
+        v = p5x_threat(s, n, -1);
+        if (v < bt) { bt = v; best = d; }
+    }
+    return best;
+}
+
+/* 상대 소유 중 추격 판단. 강제 명령 또는 -1(기존 탐색에 맡김) */
+static int p5x_chase(P5Map* map, const Snapshot* s, const P5Memory* memory, int memory_valid, int* mode)
+{
+    const int self = s->self, carrier = s->key_owner;
+    Position me = s->players[self].pos, Y, X, bestX = { 0, 0 }, bestY = { 0, 0 };
+    const int* dc; int i, d, best_clash = 100000, has_blocker = 0, r;
+    *mode = 0;
+    if (carrier < 0 || carrier == self || s->players[self].hp <= 0) return -1;
+    /* 이미 붙어 있으면 기존 탐색(공격 판단)에 맡긴다 */
+    if (abs(me.x - s->players[carrier].pos.x) + abs(me.y - s->players[carrier].pos.y) <= 2) return -1;
+    /* 1) 내가 앞질러 막을 수 있으면 막을 칸으로 */
+    if (p5x_intercept(map, s, self, carrier, &Y, &X)) {
+        *mode = 1;
+        r = p5x_step_toward(map, s, Y);
+        return r >= 0 ? r : -1; /* 도착했으면 탐색이 공격 타이밍을 고른다 */
+    }
+    /* 2) 막아 줄 다른 플레이어가 있으면 충돌 지점 근처로 따라간다(어부지리) */
+    dc = p5_distances(map, s->players[carrier].pos, 1);
+    for (i = 0; i < PLAYER_COUNT; ++i) {
+        const PlayerState* b = &s->players[i];
+        Position by, bx;
+        if (i == self || i == carrier || b->hp <= 0 || b->rank) continue;
+        if (memory_valid && memory->brain.initialized && memory->brain.prof[i].samples >= 6 &&
+            memory->brain.prof[i].aggression < 0.35f) continue; /* 싸움을 피하는 성향은 막아 주지 않는다 */
+        if (!p5x_intercept(map, s, i, carrier, &by, &bx)) continue;
+        if (dc[bx.y * s->size + bx.x] < best_clash) { best_clash = dc[bx.y * s->size + bx.x]; bestX = bx; bestY = by; has_blocker = 1; }
+    }
+    if (has_blocker) {
+        const int* dw = p5_distances(map, me, 0); Position goal = me; int gbest = 100000;
+        *mode = 2;
+        for (d = 0; d < 4; ++d) { /* 열쇠가 떨어질 칸(X) 옆, 막는 쪽 공격 범위 밖 */
+            Position z = { bestX.x + p5_dx[d], bestX.y + p5_dy[d] }; int t;
+            if (!p5x_walkable(s, z) || p5_same(z, bestY)) continue;
+            if (abs(z.x - bestY.x) <= 1 && abs(z.y - bestY.y) <= 1) continue;
+            t = dw[z.y * s->size + z.x];
+            if (t < gbest) { gbest = t; goal = z; }
+        }
+        if (gbest >= 100000) goal = bestX;
+        r = p5x_step_toward(map, s, goal);
+        return r >= 0 ? r : -1;
+    }
+    /* 3) 아무도 못 막으면 추격 포기: 열쇠 시작점 옆에서 다음 열쇠를 기다린다 */
+    {
+        const int* dw = p5_distances(map, me, 0); Position goal = me; int gbest = 100000, at_post = 0;
+        *mode = 3;
+        for (d = 0; d < 4; ++d) {
+            Position z = { s->key_start.x + p5_dx[d], s->key_start.y + p5_dy[d] }; int t;
+            if (!p5x_walkable(s, z)) continue;
+            if (p5_same(z, me)) at_post = 1;
+            t = dw[z.y * s->size + z.x];
+            if (t < gbest) { gbest = t; goal = z; }
+        }
+        if (at_post) { /* 자리 유지: 시작점 옆 다른 빈칸으로 오가며 충전 */
+            for (d = 0; d < 4; ++d) {
+                Position n = { me.x + p5_dx[d], me.y + p5_dy[d] };
+                if (!p5x_walkable(s, n) || p5x_occupied(s, n)) continue;
+                if (abs(n.x - s->key_start.x) + abs(n.y - s->key_start.y) == 1 && p5x_threat(s, n, -1) == 0) return d;
+            }
+            return -1;
+        }
+        r = p5x_step_toward(map, s, goal);
+        return r >= 0 ? r : -1;
+    }
+}
+
+/* 열쇠를 들고 HP 1: 출구까지 최단경로로 계속 전진(같은 거리면 위협이 적은 칸) */
+static int p5x_carrier_commit(P5Map* map, const Snapshot* s)
+{
+    Position me = s->players[s->self].pos; int d, best = -1, bt = 1000000;
+    int here = p5_steps(map, me, s->exit, 1);
+    for (d = 0; d < 4; ++d) {
+        Position n = { me.x + p5_dx[d], me.y + p5_dy[d] }; int v;
+        if (!p5_inside(s, n) || s->terrain[n.y][n.x] == '#' || p5x_occupied(s, n)) continue;
+        if (p5_same(n, s->exit)) return d;
+        if (p5_steps(map, n, s->exit, 1) >= here) continue;
+        v = p5x_threat(s, n, -1);
+        if (v < bt) { bt = v; best = d; }
+    }
+    return best;
+}
+
 Command player5_choose_command(const char* state_path)
 {
     Snapshot root; P5Map map; P5Node* beams, * next, * swap; P5Memory memory;
@@ -2298,6 +2447,14 @@ Command player5_choose_command(const char* state_path)
             }
             if (best_dir >= 0)p5x_forced = COMMAND_DROP_UP + best_dir;
         }
+    }
+    if (p5x_forced < 0 && root.key_owner == root.self && root.players[root.self].hp == 1) {
+        int c = p5x_carrier_commit(&map, &root); /* [P11] HP1 소유자는 왕복 대신 전진 */
+        if (c >= 0) p5x_forced = c;
+    }
+    if (p5x_forced < 0 && root.key_owner >= 0 && root.key_owner != root.self) {
+        int chase_mode, c = p5x_chase(&map, &root, &memory, memory_valid, &chase_mode); /* [P11] 추격 판단 */
+        if (c >= 0) p5x_forced = c;
     }
     for (action = 4; action < 8; ++action)if (p5_holding_attack(&map, &root, &memory, (Command)action))defending = 1;
     if (p5_plan_relevant(&map, &root, &memory)) {
@@ -2453,4 +2610,4 @@ Command player5_choose_command(const char* state_path)
     }
     p5_memory_save(memory_path, &root, result, &memory);
     free(map.distance); free(beams); free(next); return result;
-}
+}

@@ -1,1231 +1,1615 @@
-﻿#include "player_api.h"
+﻿/* 제출본 player4.c — 팀 "밥풀릭스" (출구 고정 어부지리 매복 + 다중 골목 우회 + 전략적 열쇠 투하 & 근접 정밀 타격 미니맥스) */
+#include "player_api.h"
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <time.h>
 
-/* 화면에 표시되는 이름 */
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 char player4_name[PLAYER_NAME_BYTES] = u8"밥풀릭스";
 
-/* ===== P4 v4 : 명령 16개를 위험/이득 점수로 평가하는 AI =====
-   핵심
-   1) 열쇠 경쟁은 "내 도착 턴 vs 상대 도착 턴(부활 대기 포함)"으로 정한다.
-   2) 남이 열쇠를 들면: 소유자의 출구 최단 경로를 계산해 내가 먼저 도착할 수 있는 칸을 고른다.
-      - 그 칸에 서서 막기(차단): 우회 거리가 늘어나는 길목일수록 가치가 높다. 움직이지 않는 사람 칸으로
-        이동하면 이동이 취소되고 이동한 쪽만 피해 1이라는 규칙을 이용한다.
-      - 또는 경로 칸 옆에 서서 그 칸을 부채꼴로 덮는다(공격은 이동 후 위치를 친다).
-   3) 내가 열쇠를 들면: 막은 적을 벽으로 보고 우회로를 찾고, 공격하지 않는다.
-      HP 2로 출구 바로 앞이면 위험을 무시하고 들어간다(그 턴 피해는 최대 1).
-   4) 위협은 현실적으로: 적 공격은 8칸 중 3칸만 맞히므로 확률로 계산하고, 같은 칸으로 들어가는 충돌도 확률로 계산한다.
-   매 턴 별도 프로세스이므로 이전 턴 상태는 저장하지 않는다. */
+/* =============================== 1. 상수 =============================== */
 
-#ifndef P4_FN
-#define P4_FN player4_choose_command
-#endif
-#ifndef P4_GO_BIAS
-#define P4_GO_BIAS 1       /* 열쇠 경쟁에서 이 값만큼 불리해도 간다 */
-#endif
-#ifndef P4_IDLE_DIV
-#define P4_IDLE_DIV 3      /* 열쇠가 이 턴 방치될 때마다 허용 폭 +1 */
-#endif
-#ifndef P4_PATIENCE
-#define P4_PATIENCE 40     /* 이 턴마다 허용 폭 +1 */
-#endif
-#ifndef P4_STAGE_R
-#define P4_STAGE_R 2       /* 열쇠 대기 거리 */
-#endif
-#ifndef P4_ATK_P
-#define P4_ATK_P 50        /* 적이 사정권의 나를 공격할 확률(%) */
-#endif
-#ifndef P4_W
-#define P4_W 3             /* 거리 1칸당 점수 */
-#endif
-#ifndef P4_HIT_COST2
-#define P4_HIT_COST2 14    /* HP 2일 때 피격 비용 */
-#endif
-#ifndef P4_HIT_COST1
-#define P4_HIT_COST1 60    /* HP 1일 때 피격 비용 */
-#endif
-#ifndef P4_ATK_VAL
-#define P4_ATK_VAL 14      /* 공격 성공 기본 가치 */
-#endif
-#ifndef P4_CARRIER_MUL
-#define P4_CARRIER_MUL 3.5 /* 열쇠 소유자 공격 가치 배율 */
-#endif
-#ifndef P4_BUMP_VAL
-#define P4_BUMP_VAL 45     /* 소유자가 내 칸으로 들어오다 취소될 때의 가치 */
-#endif
-#ifndef P4_BLOCK_W
-#define P4_BLOCK_W 6       /* 우회 거리 1칸당 차단 가치 */
-#endif
-#ifndef P4_AMBUSH_V
-#define P4_AMBUSH_V 24     /* 경로 칸 옆 매복 기본 가치 */
-#endif
-#ifndef P4_CHASE_TURN
-#define P4_CHASE_TURN 150  /* 이 턴 이후 소유자가 안 나가면 직접 쫓는다 */
-#endif
+enum Direction { DIR_UP, DIR_DOWN, DIR_LEFT, DIR_RIGHT, DIR_COUNT };
+enum ActionKind { KIND_MOVE, KIND_ATTACK, KIND_PICK, KIND_DROP };
+#define ACTION_COUNT 12
 
-#ifndef P4_URG_START
-#define P4_URG_START 120   /* 이 턴부터 위험을 덜 따진다 */
-#endif
-#ifndef P4_URG_SPAN
-#define P4_URG_SPAN 300.0  /* 이 턴 동안 선형으로 줄인다 */
-#endif
-#ifndef P4_URG_PROG
-#define P4_URG_PROG 60.0   /* 열쇠를 든 채 이 턴이 지날 때마다 전진 가중치 +1 */
-#endif
-#ifndef P4_URG_WMAX
-#define P4_URG_WMAX 8.0
-#endif
-#ifndef P4_URG_MIN
-#define P4_URG_MIN 0.15    /* 위험 비용의 최소 배율 */
-#endif
+static const int DX[DIR_COUNT] = { 0, 0, -1, 1 };
+static const int DY[DIR_COUNT] = { -1, 1, 0, 0 };
 
-#ifndef P4_PATH_RISK
-#define P4_PATH_RISK 2.0   /* 출구 경로 비용: 상대 공격 범위 칸(피격 확률 1.0 기준)에 더하는 거리 */
-#endif
+#define UNREACHABLE 1000000
+#define SEARCH_MAX_SCORE (UNREACHABLE * 10)
+#define SEARCH_MIN_SCORE (-UNREACHABLE * 10)
+#define NO_SCORE (-1000000000)
+#define REPLY_IDLE (-2)
 
-#ifndef P4_CROWD
-#define P4_CROWD 3         /* 열쇠를 든 채 출구 3칸 이내 상대가 이 수 이상이면 입구 앞에서 대기 */
+/* --- 연산 시간 및 깊이 --- */
+#define SEARCH_TIME_MS 180
+#ifndef MAX_SEARCH_DEPTH
+#define MAX_SEARCH_DEPTH 6
 #endif
-#ifndef P4_CROWD1
-#define P4_CROWD1 P4_CROWD /* 내 체력이 1일 때 입구 앞에서 기다리는 기준 상대 수(체력 2는 P4_CROWD 그대로) */
-#endif
-#ifndef P4_PICK_Q
-#define P4_PICK_Q 70       /* 열쇠 옆의 상대가 같은 턴에 줍기를 시도할 확률(%): 동시에 줍으면 둘 다 취소 + 1피해 */
-#endif
-#ifndef P4_PICK_V
-#define P4_PICK_V 500      /* 열쇠를 줍는 가치 */
-#endif
-#ifndef P4_PICKER_ATK
-#define P4_PICKER_ATK 0    /* 열쇠를 주우려 가만히 서 있는 상대를 공격하는 추가 가치(0이면 쓰지 않는다) */
-#endif
-#ifndef P4_CLAIM
-#define P4_CLAIM 1         /* 1이면 열쇠를 안 가는 자리는 열쇠 옆이 아니라 출구 근처의 덜 붐비는 칸을 미리 차지한다 */
-#endif
-#ifndef P4_CLAIM_MASK
-#define P4_CLAIM_MASK 40   /* 자리(0 TL,1 TM,2 TR,3 BL,4 BM,5 BR) 비트마스크: 적용할 자리. 40 = BL·BR만 */
-#endif
-#ifndef P4_CLAIM_R
-#define P4_CLAIM_R 3       /* 출구까지의 걸음 수가 이 값 이하인 칸만 후보 */
-#endif
-#ifndef P4_CLAIM_CW
-#define P4_CLAIM_CW 4      /* 주변(체비쇼프 2 이내) 상대 한 명당 감점(가까울수록 크게) */
-#endif
-#ifndef P4_CLAIM_ADJ
-#define P4_CLAIM_ADJ 6     /* 출구 바로 옆 칸 가산점(열쇠가 떨어지면 바로 줍고 들어갈 수 있다) */
-#endif
-#ifndef P4_CLAIM_DW
-#define P4_CLAIM_DW 0.8    /* 내 이동 거리 1칸당 감점 */
-#endif
-#ifndef P4_WAIT
-#define P4_WAIT 1          /* 1이면 출구 근처를 지키는 상대가 많을 때 열쇠를 줍지 않고 지켜본다 */
-#endif
-#ifndef P4_WAIT_MASK
-#define P4_WAIT_MASK 23    /* 적용할 자리 비트마스크(0 TL,1 TM,2 TR,3 BL,4 BM,5 BR). 23 = BL·BR 제외 */
-#endif
-#ifndef P4_WAIT_W1
-#define P4_WAIT_W1 1.0     /* HP 1인 지킴이를 세는 비중(1.0이면 HP와 상관없이 1명, 낮을수록 약해진 지킴이를 무시) */
-#endif
-#ifndef P4_WAIT_NTAB
-#define P4_WAIT_NTAB { 2, 2, 2, 2, 2, 2 }   /* 자리별 지킴이 기준(0 TL,1 TM,2 TR,3 BL,4 BM,5 BR) */
-#endif
-#ifndef P4_WAIT_R
-#define P4_WAIT_R 3        /* 출구까지의 걸음 수가 이 값 이하인 상대를 지킴이로 센다 */
-#endif
-#ifndef P4_WAIT_UNTIL
-#define P4_WAIT_UNTIL 150  /* 이 턴 이후에는 기다리지 않는다(아무도 안 줍는 교착 방지) */
-#endif
-#ifndef P4_DROP
-#define P4_DROP 1          /* 1이면 열쇠를 든 채 한 명이 따라붙을 때 열쇠를 일부러 떨어뜨려 줍는 순간을 노린다 */
-#endif
-#ifndef P4_DROP_MASK
-#define P4_DROP_MASK 56    /* 적용할 자리 비트마스크(0 TL,1 TM,2 TR,3 BL,4 BM,5 BR). 56 = BL·BM·BR (3위 내 비율이 오른 자리) */
-#endif
-#ifndef P4_DROP_V
-#define P4_DROP_V 40.0     /* 떨어뜨리기 가치 */
-#endif
-#ifndef P4_DROP_MIND
-#define P4_DROP_MIND 4     /* 출구까지의 걸음 수가 이 값 이상일 때만(출구 코앞이면 그냥 달린다) */
-#endif
-#ifndef P4_DROP_ANYHP
-#define P4_DROP_ANYHP 0    /* 1이면 상대 HP가 2여도 떨어뜨린다(기본은 HP 1일 때만: 줍는 턴의 확정 타격으로 처치) */
-#endif
-#ifndef P4_DROP_ATK
-#define P4_DROP_ATK 150.0  /* 떨어뜨린 뒤 줍는 상대를 때리는 가치 */
-#endif
-#ifndef P4_DROP_CD
-#define P4_DROP_CD 24      /* 기억 없이 반복을 막는 방법: 매 이 턴 중 앞 P4_DROP_WIN 턴에만 떨어뜨릴 수 있다 */
-#endif
-#ifndef P4_DROP_WIN
-#define P4_DROP_WIN 4
-#endif
-#ifndef P4_CARRIER_SAFE
-#define P4_CARRIER_SAFE 0  /* 1이면 열쇠 소유자(공격 불가)가 내 칸으로 올 확률은 이동 위험에서 뺀다 */
-#endif
-#ifndef P4_CARRY_NOURG
-#define P4_CARRY_NOURG 0   /* 1이면 열쇠를 든 동안은 시간이 지나도 피격 비용을 줄이지 않는다 */
-#endif
-#ifndef P4_CARRY_PA
-#define P4_CARRY_PA 0.6    /* 열쇠를 든 동안 인접 칸 피격 확률 배율(공격 확률 P4_ATK_P에 곱함, 평소는 0.6) */
-#endif
-#ifndef P4_CSURE
-#define P4_CSURE 0         /* 1이면 열쇠 소유자는 내 부채꼴에 들어올 확률이 P4_CSURE_THR 이상일 때만 공격 가치를 다 쳐 준다(아니면 거리를 좁힌다) */
-#endif
-#ifndef P4_CSURE_THR
-#define P4_CSURE_THR 0.7
-#endif
-#ifndef P4_CSURE_F
-#define P4_CSURE_F 0.25    /* 확실하지 않을 때 소유자 공격 가치에 곱하는 배율 */
-#endif
-#ifndef P4_NOCHASE
-#define P4_NOCHASE 0       /* 1이면 소유자를 앞질러 막을 길목이 없을 때 뒤쫓지 않고 출구 근처에서 기다린다 */
-#endif
-#ifndef P4_NC_MASK
-#define P4_NC_MASK 63      /* 적용할 자리 비트마스크(0 TL,1 TM,2 TR,3 BL,4 BM,5 BR) */
-#endif
-#ifndef P4_NC_R
-#define P4_NC_R 3          /* 기다리는 칸의 출구까지 걸음 수 */
-#endif
-#ifndef P4_URG_GUARD
-#define P4_URG_GUARD 0     /* 1이면 열쇠를 든 채 출구 근처에 상대가 P4_UG_N명 이상이면 시간이 지나도 위험을 줄이거나 돌진하지 않고 입구 앞에서 기다린다 */
-#endif
-#ifndef P4_UG_N
-#define P4_UG_N 2          /* 출구 3칸 이내 상대 수 기준 */
-#endif
-#ifndef P4_UG_UNTIL
-#define P4_UG_UNTIL 450    /* 이 턴 이후에는 교착 방지로 다시 돌진한다 */
-#endif
-#ifndef P4_ASTAR
-#define P4_ASTAR 0         /* 1이면 열쇠를 든 채 이동할 때 시간까지 따지는 A* 로 "맞지 않고 출구에 닿는" 경로 비용을 계산해 이동을 고른다 */
-#endif
-#ifndef P4_AS_T
-#define P4_AS_T 20         /* A* 가 내다보는 최대 걸음 수 */
-#endif
-#ifndef P4_AS_REACH
-#define P4_AS_REACH 0.25   /* 지금은 떨어져 있지만 t걸음 안에 붙을 수 있는 상대의 공격 위험 배율 */
-#endif
-#ifndef P4_AS_HIT
-#define P4_AS_HIT 1.0      /* 피격 1회(확률 1)를 걸음 수로 환산하는 배율(1.0 = 이동 점수식의 피격 비용과 같은 값) */
-#endif
-#ifndef P4_HOLD_R
-#define P4_HOLD_R 5        /* 대기 거리(출구까지의 걸음 수) */
-#endif
-#ifndef P4_HOLD_UNTIL
-#define P4_HOLD_UNTIL 160  /* 이 턴 이후에는 기다리지 않는다(교착 방지) */
-#endif
+#define DEPTH_TIME_GROWTH 3
+#define TIME_CHECK_MASK 255
 
-#ifndef P4_CARRY_HITMUL
-#define P4_CARRY_HITMUL 3.0 /* 열쇠를 든 동안 피격 비용 배율(1.5→3.0: 좌상단 자리 다른 팀 코드 상대 평균 순위 3.52→3.35) */
-#endif
+/* --- 공격 충전 규칙 --- */
+#define CHARGE_MAX MAX_ATTACK_CHARGE
+#define ATTACK_COST 1
+#define CHARGE_GAIN 1
+static const int CHARGE_VALUE[CHARGE_MAX + 1] = { 0, 95, 155, 185 };
 
-/* ---------- 자리별 오프닝 층 ----------
-   공통 코어(탈출/교전/교착 방지)는 모든 자리가 같고, 시작 자리(spawn)에 따라 초반 행동 몇 가지만 다르게 한다.
-   자리 번호 = 위/아래(0/1) * 3 + 왼/가운데/오른쪽(0/1/2) : 0 좌상, 1 상중, 2 우상, 3 좌하, 4 하중, 5 우하.
-   각 칸: { 열쇠 경쟁 허용폭 보정(+면 서둘러 간다, -면 기다린다), 대기 거리, 대기 기준(0 열쇠 / 1 출구), 위험 비용 배율(%) } */
-#ifndef P4_SEAT_TABLE
-#define P4_SEAT_TABLE { {0, 2, 0, 100}, {0, 2, 0, 100}, {0, 2, 0, 100}, {0, 2, 0, 100}, {0, 2, 0, 100}, {0, 2, 0, 100} }
-#endif
+/* --- 위험 및 어부지리 가중치 --- */
+#define RISK_PENALTY_HP1 820
+#define RISK_PENALTY_HP2 500
+#define RISK_PENALTY_STEP 60
+#define CARRY_RISK_FACTOR 2
+#define CROWD_PENALTY_HP1 280
+#define CROWD_PENALTY_HP2 200
 
-#ifndef P4_CAUT
-#define P4_CAUT 0          /* 1이면 보수 모드: HP 1로 열쇠를 들고 출구에 다가갈 때, 그리고 외길 진입 때 위협이 있으면 접근을 미룬다 */
-#endif
-#ifndef P4_CAUT_N
-#define P4_CAUT_N 2        /* 내 주변(체비쇼프 3)에 공격 가능한 상대가 이만큼 이상이면 출구 접근 미룸 */
-#endif
-#ifndef P4_CAUT_PEN
-#define P4_CAUT_PEN 4.0    /* 출구에 가까워지는 이동에 더하는 비용 */
-#endif
-#ifndef P4_CAUT_UNTIL
-#define P4_CAUT_UNTIL 400  /* 이 턴 이후에는 보수 모드를 끈다(영원히 미루지 않도록) */
-#endif
-#ifndef P4_CORR_R
-#define P4_CORR_R 4        /* 외길 입구/안에 공격 가능한 상대가 이 체비쇼프 거리 안이면 진입 미룸 */
-#endif
-#ifndef P4_CORR_PEN
-#define P4_CORR_PEN 4.0    /* 외길 진입 비용 */
-#endif
-#ifndef P4_BAIL
-#define P4_BAIL 0          /* 1이면 HP 1로 열쇠를 들고 공격 가능한 상대 둘 이상이 가까이 있을 때 열쇠를 내려놓고 빠진다(죽지 않는 것이 우선) */
-#endif
-#ifndef P4_BAIL_N
-#define P4_BAIL_N 2        /* 내 주변(체비쇼프 3)의 공격 가능한 상대 수 기준 */
-#endif
-#ifndef P4_BAIL_V
-#define P4_BAIL_V 120.0    /* 빠지기 가치(피격 위험 비용과 겨룬다) */
-#endif
-#ifndef P4_BAIL_MIND
-#define P4_BAIL_MIND 2     /* 출구까지 이 걸음 수 이상일 때만(코앞이면 그냥 달린다) */
-#endif
-#ifndef P4_BAIL_CD
-#define P4_BAIL_CD 20      /* 기억 없이 반복을 막는 방법: 매 이 턴 중 앞 P4_BAIL_WIN 턴에만 */
-#endif
-#ifndef P4_BAIL_WIN
-#define P4_BAIL_WIN 10
-#endif
-#ifndef P4_SAFE
-#define P4_SAFE 1          /* 1이면 HP가 2일 때도 피격 위험을 크게 본다(첫 피격 자체를 피한다) */
-#endif
-#ifndef P4_SAFE_NC
-#define P4_SAFE_NC 0       /* 1이면 SAFE를 열쇠가 없을 때만 적용(열쇠를 든 동안은 기존 로직) */
-#endif
-#ifndef P4_SAFE_MUL
-#define P4_SAFE_MUL 2.5    /* HP 2일 때 피격 비용 배율 */
-#endif
-#ifndef P4_SAFE_NEAR
-#define P4_SAFE_NEAR 1.5   /* 이동 후 칸이 사정권 후보(상대 옆 8칸)가 아니어도 상대와 체비쇼프 2 이내면 더하는 비용 */
-#endif
-#ifndef P4_DP
-#define P4_DP 0            /* 1이면 상대들끼리 싸우다 죽어 쉬는 틈(사망 횟수 누적)을 노려 출구 진입 시점을 고른다 */
-#endif
-#ifndef P4_DP_W2
-#define P4_DP_W2 0.5       /* 이미 2번 이상 죽은 상대(긴 휴식 예정)의 위협 가중치 */
-#endif
-#ifndef P4_DP_W1
-#define P4_DP_W1 0.6       /* HP 1 상대의 위협 가중치 */
-#endif
-#ifndef P4_DP_OUT
-#define P4_DP_OUT 2        /* 쉬는 중(rest 4턴 이상)인 상대가 이 수 이상이면 틈이 열린 것으로 보고 대기 기준을 낮춘다 */
-#endif
-#ifndef P4_DP_UNTIL
-#define P4_DP_UNTIL 260    /* 틈 대기를 허용하는 마지막 턴 */
-#endif
+/* --- 출구 권역 사수(어부지리 앵커) 설정 --- */
+#define EXIT_ANCHOR_RADIUS 4     /* 출구로부터 유지할 최대 반경 */
+#define EXIT_DRIFT_PENALTY 140   /* 반경 밖으로 벗어나려 할 때 칸당 이동 감점 */
+#define KEY_OPPORTUNITY_DIST 3   /* 열쇠가 출구 반경 이 거리 이내로 오면 직접 회수 시도 */
 
-#ifndef P4_MEM
-#define P4_MEM 0           /* 1이면 턴 사이 기억 파일(<상태파일>.p4-자리-memory)에 상대별 정지 턴 수를 쌓아 출구 지키는 상대를 알아본다 */
-#endif
-#ifndef P4_MEM_STILL
-#define P4_MEM_STILL 3     /* 이 턴 이상 같은 자리에 있으면 "서 있는 상대"로 본다 */
-#endif
-#ifndef P4_MEM_STAY
-#define P4_MEM_STAY 0.8    /* 서 있는 상대가 이번 턴도 제자리일 확률 */
-#endif
-#ifndef P4_MEM_CAMP
-#define P4_MEM_CAMP 2      /* 열쇠를 든 채 출구 3칸 이내에 서 있는 상대가 이 수 이상이면 입구 앞에서 기다린다 */
-#endif
-#ifndef P4_MEM_UNTIL
-#define P4_MEM_UNTIL 240   /* 서 있는 상대 기준 대기를 허용하는 마지막 턴 */
-#endif
+/* --- A* 및 우회 다익스트라 칸 비용 --- */
+#define ASTAR_DANGER_NOW 3
+#define ASTAR_DANGER_AHEAD 3
+#define ASTAR_LOOKAHEAD 4
+#define BYPASS_ENEMY_OCC 35
+#define BYPASS_DANGER_COST 14
+#define BYPASS_CORRIDOR_BLK 18
 
-#ifndef P4_WATCH
-#define P4_WATCH 0         /* 1이면 초반에는 열쇠를 쫓지 않고 출구 근처 안전한 칸에서 관망한다(앞선 팀이 탈출하고 상대가 줄면 움직인다) */
-#endif
-#ifndef P4_WATCH_FIN
-#define P4_WATCH_FIN 2     /* 이 수만큼 탈출자가 나오면 관망을 끝내고 일반 로직으로 돌아간다 */
-#endif
-#ifndef P4_WATCH_UNTIL
-#define P4_WATCH_UNTIL 260 /* 이 턴 이후에는 관망하지 않는다(교착 방지) */
-#endif
-#ifndef P4_WATCH_MIN
-#define P4_WATCH_MIN 3     /* 관망 칸의 출구까지 걸음 수 하한 */
-#endif
-#ifndef P4_WATCH_MAX
-#define P4_WATCH_MAX 6     /* 상한 */
-#endif
-#ifndef P4_WATCH_PREF
-#define P4_WATCH_PREF 4    /* 선호 거리 */
-#endif
-#ifndef P4_WATCH_MARGIN
-#define P4_WATCH_MARGIN 3  /* 관망 중 열쇠가 바닥에 있을 때 내가 이만큼 이상 앞서야 줍는다 */
-#endif
+/* --- 생존 보장 경로 --- */
+#define SAFE_PATH_HORIZON 3
+#define SAFE_PATH_MAX_TURNS 42
+
+/* --- 열쇠 거리 및 어부지리 전환 / 근접 정밀 공격 --- */
+#define MOVE_STEP_SCORE 45
+#define PICK_SCORE 2200
+#define PICK_CONTESTED_SCORE 900
+#define HIT_VALUE_HP2 110
+#define HIT_VALUE_HP1 380
+#define KEY_OWNER_HIT_MULT 5
+#define ATTACK_CONSIDER_RANGE 2
+#define MIN_ATTACK_RAW_SCORE 45
+#define OWNER_EXIT_WEIGHT 4
+#define DUEL_EXIT_RANGE 4
+
+/* --- 미니맥스 --- */
+#define MM_MIN_DEPTH 4
+#define MM_REPLY_ENEMIES 2
+#define MM_REPLY_RANGE 4
+#define MM_ATTACK_NEARBY 2
+#define MM_SLACK 560
+#define MM_NODE_CAP 240000
+
+/* --- 평가 함수 --- */
+#define EVAL_WIN 1000000
+#define EVAL_WIN_PER_TURN_LEFT 1000
+#define EVAL_OTHER_ESCAPED 200000
+#define EVAL_DEATH 7500
+#define EVAL_HP_LOSS 1050
+#define EVAL_CARRY_BONUS 3000
+#define EXIT_DIST_WEIGHT 55
+#define GOAL_DIST_WEIGHT 45
+#define EVAL_FAR_DIST 60
+#define EVAL_HIT_OWNER 1750
+#define EVAL_OWNER_DROPPED 2800
+#define EVAL_HIT_OTHER 130
+#define EVAL_ADJ_HP1 560
+#define EVAL_ADJ_HP2 230
+
+/* --- 고착 해결사 및 진동 방지 --- */
+#define STALL_BREAK_COUNT 240
+#define STALL_DIRECT_COUNT 520
+#define STALL_COUNT_CAP 1000000
+#define STALL_BREAK_SLACK 1600
+#define STALL_REVISIT_PENALTY 65
+#define NORMAL_REVISIT_PENALTY 14
+#define STALL_SCENE_HISTORY 16
+#define STALL_POS_HISTORY 12
+#define STALL_DIRECT_DIST_MULT 16
+
+#define HL_MIN_CHANCES 8
+#define AB_TAG " AB"
+#define AB_FIELDS (3 + 3 * PLAYER_COUNT)
+#define MEMO_SUFFIX ".p4_babpul_stall.txt"
+#define MEMO_TAG "GS4 "
+#define MEMO_HEADER_FIELDS 6
+#define MEMO_FIELDS (MEMO_HEADER_FIELDS + STALL_SCENE_HISTORY + STALL_POS_HISTORY)
+#define POS_PACK 64
+#define SCENE_ABSENT 4095
+#define SCENE_OWNER_STRIDE 4096
+#define FNV_OFFSET 2166136261u
+#define FNV_PRIME 16777619u
+
+enum StallLevel { STALL_NONE, STALL_BREAK, STALL_DIRECT };
+
+/* ============================== 2. 자료구조 ============================== */
+
+static int g_charge[PLAYER_COUNT];
+static int g_stall_level;
+static int g_slack;
+static int g_stall_count;
+static int g_harmless[PLAYER_COUNT];
+static unsigned char g_recent_visits[MAP_MAX][MAP_MAX];
 
 typedef struct {
-    unsigned int magic;
-    int turn, self, size;
-    Position pos[PLAYER_COUNT];
-    int hp[PLAYER_COUNT];
-    unsigned int deaths[PLAYER_COUNT];
-    int still[PLAYER_COUNT];
-} P4Mem;
-#define P4_MEM_MAGIC 0x50344D31u
+    int turn, last_owner, ranked, no_progress, scene_next, pos_next;
+    unsigned scenes[STALL_SCENE_HISTORY];
+    int positions[STALL_POS_HISTORY];
+} StallMemo;
+static StallMemo g_memo;
+static char g_memo_path[1024];
 
-#ifndef P4_CHG_PEN1
-#define P4_CHG_PEN1 6.0    /* 공격 충전이 1일 때 제자리 공격(충전 소모) 감점: 0이 되면 다음 턴은 반드시 움직여야 한다 */
-#endif
-#ifndef P4_CHG_PEN2
-#define P4_CHG_PEN2 1.5    /* 충전 2일 때 감점 */
-#endif
+typedef struct {
+    int turn, streak, approach;
+    int charge[PLAYER_COUNT], chances[PLAYER_COUNT], attacks[PLAYER_COUNT];
+} AbMemo;
+static AbMemo g_ab;
+static int g_ab_loaded;
 
-#ifndef P4_SEATLESS
-#define P4_SEATLESS 1      /* 1이면 시작 좌표(자리)별 분기를 쓰지 않는다: 모든 자리가 같은 설정(맵이 바뀌어도 동작이 같다) */
-#endif
-#ifndef P4_U_WAIT
-#define P4_U_WAIT 1        /* 자리 구분 없이 지켜보기(P4_WAIT)를 적용할지 */
-#endif
-#ifndef P4_U_CLAIM
-#define P4_U_CLAIM 0       /* 출구 근처 칸 선점(P4_CLAIM) */
-#endif
-#ifndef P4_U_DROP
-#define P4_U_DROP 1        /* 열쇠 드롭 전술(P4_DROP) */
-#endif
-#if P4_SEATLESS
-#undef P4_WAIT_MASK
-#undef P4_CLAIM_MASK
-#undef P4_DROP_MASK
-#define P4_WAIT_MASK P4_U_WAIT
-#define P4_CLAIM_MASK P4_U_CLAIM
-#define P4_DROP_MASK P4_U_DROP
-#endif
+typedef struct {
+    signed char x[PLAYER_COUNT], y[PLAYER_COUNT], hp[PLAYER_COUNT], alive[PLAYER_COUNT], charge[PLAYER_COUNT];
+    signed char owner, key_x, key_y;
+    signed char escaped;
+    signed char lost_key;
+} SimState;
 
-#ifndef P4_SIDE
-#define P4_SIDE 1          /* 1이면 출구로 갈 때 상대가 몰린 입구를 피해 사람 없는 쪽으로 돌아 들어간다 */
-#endif
-#ifndef P4_SIDE_W
-#define P4_SIDE_W 1.0      /* 칸 주변에 상대가 있을 때 경로 비용에 더하는 값(상대가 바로 옆이면 이만큼) */
-#endif
-#ifndef P4_SIDE_R
-#define P4_SIDE_R 2        /* 이 체비쇼프 거리까지 상대의 영향을 센다 */
-#endif
-#ifndef P4_SIDE_EXIT
-#define P4_SIDE_EXIT 1.3   /* 출구 5걸음 이내 상대(지킴이)에게 곱하는 가중 */
-#endif
+typedef struct {
+    const Snapshot* s;
+    int me, nodes, cap, timed, stop;
+    int dist_goal[MAP_MAX][MAP_MAX], dist_exit[MAP_MAX][MAP_MAX];
+} SearchCtx;
 
-#ifndef P4_BLOCK
-#define P4_BLOCK 0         /* 1이면 열쇠가 없을 때 출구 근처에서 상대(와 앞으로 열쇠를 들 사람)의 출구 길을 가장 많이 늘리는 칸을 지킨다 */
-#endif
-#ifndef P4_BLK_R
-#define P4_BLK_R 6         /* 출구까지 걸음 수가 이 값 이하인 칸을 막을 후보로 본다 */
-#endif
-#ifndef P4_BLK_W
-#define P4_BLK_W 3.0       /* 상대 길이 1칸 늘어날 때의 점수 */
-#endif
-#ifndef P4_BLK_KEYW
-#define P4_BLK_KEYW 2.0    /* 열쇠 자리에서 출구로 가는 길(앞으로 열쇠를 든 사람이 갈 길)의 가중 */
-#endif
-#ifndef P4_BLK_UNTIL
-#define P4_BLK_UNTIL 400   /* 이 턴 이후에는 막기 자리를 쓰지 않는다 */
-#endif
+typedef struct {
+    int from_x[PLAYER_COUNT], from_y[PLAYER_COUNT], to_x[PLAYER_COUNT], to_y[PLAYER_COUNT];
+    int kind[PLAYER_COUNT], ok[PLAYER_COUNT], hit[PLAYER_COUNT];
+} Intents;
 
-#ifndef P4_TOL
-#define P4_TOL 1           /* 1이면 상대의 공격 충전을 보고, 한 대 정도 맞아도 살 수 있으면(HP 2) 출구로 들어간다 */
-#endif
-#ifndef P4_TOL_W0
-#define P4_TOL_W0 0.5      /* 충전 0인 지킴이를 세는 비중(다음 턴 움직이면 충전 1이 되므로 완전히 무시하지는 않는다) */
-#endif
-#ifndef P4_RUSH_D
-#define P4_RUSH_D 0        /* 출구까지 걸음 수가 이 값 이하일 때만 돌진 허용 */
-#endif
-#ifndef P4_RUSH_N
-#define P4_RUSH_N 1        /* 내 주변(체비쇼프 3) 공격 가능한 상대가 이 수 이하이면 한 대는 감수 */
-#endif
-#ifndef P4_RUSH_MUL
-#define P4_RUSH_MUL 0.3    /* 돌진 때 피격 비용 배율 */
-#endif
+typedef struct {
+    const Snapshot* s;
+    int me, hp, carrier;
+    Position pos;
+    int danger[MAP_MAX][MAP_MAX];
+    int dist_key[MAP_MAX][MAP_MAX];
+    int dist_me[MAP_MAX][MAP_MAX];
+    int dist_exit[MAP_MAX][MAP_MAX];
+    int bypass_exit[MAP_MAX][MAP_MAX];
+    int reach[PLAYER_COUNT][MAP_MAX][MAP_MAX];
+    int choke[MAP_MAX][MAP_MAX];
+    int open_deg[MAP_MAX][MAP_MAX];
+    double openness;
+    int cost[MAP_MAX][MAP_MAX];
+    int alive_enemies;
+    int finish;
+    int escape_possible;
+    int defend_key;
+    int vulture_mode;    /* 출구 인근 어부지리 매복 모드 활성화 여부 */
+    int tx, ty;
+} Turn;
 
-#ifndef P4_TX
-#define P4_TX 0            /* 1이면 열쇠를 든 동안 시간을 펼친 계획(상대 위치를 몇 턴 앞까지 예측해 맞을 확률과 부딪힐 확률을 반영)으로 출구 비용을 계산한다 */
-#endif
-#ifndef P4_TX_H
-#define P4_TX_H 10         /* 예측 턴 수 */
-#endif
-#ifndef P4_TX_RISK
-#define P4_TX_RISK 6.0     /* 한 턴 피격 확률 1.0 당 걸음 수 환산 비용 */
-#endif
-#ifndef P4_TX_COL
-#define P4_TX_COL 3.0      /* 그 칸에 상대가 서 있을 확률 1.0 당 걸음 수 환산 비용(부딪히면 취소+피해) */
-#endif
-
-#define P4_INF 9999
-#define P4_N MAP_MAX
-
-static const int p4dx[4] = {0, 0, -1, 1};
-static const int p4dy[4] = {-1, 1, 0, 0};
-
-static int p4_in(const Snapshot *s, int x, int y)
+static inline int kind_of(int action) { return action / DIR_COUNT; }
+static inline int dir_of(int action) { return action % DIR_COUNT; }
+static inline int manhattan(int ax, int ay, int bx, int by) { return abs(ax - bx) + abs(ay - by); }
+static inline int chebyshev(int ax, int ay, int bx, int by) { return abs(ax - bx) > abs(ay - by) ? abs(ax - bx) : abs(ay - by); }
+static inline int in_map(const Snapshot* s, int x, int y) { return x >= 0 && y >= 0 && x < s->size && y < s->size; }
+static inline int not_wall(const Snapshot* s, int x, int y) { return in_map(s, x, y) && s->terrain[y][x] != '#'; }
+static inline int walkable(const Snapshot* s, int x, int y, int exit_open)
 {
-    return x >= 0 && y >= 0 && x < s->size && y < s->size;
+    return not_wall(s, x, y) && (exit_open || s->terrain[y][x] != 'E');
+}
+static inline int is_floor(const Snapshot* s, int x, int y) { return walkable(s, x, y, 0); }
+static inline int is_active(const Snapshot* s, int i) { return s->players[i].hp > 0 && !s->players[i].rank; }
+
+static int other_player_at(const Snapshot* s, int me, int x, int y)
+{
+    int j;
+    for (j = 0; j < PLAYER_COUNT; ++j)
+        if (j != me && is_active(s, j) && s->players[j].pos.x == x && s->players[j].pos.y == y) return 1;
+    return 0;
 }
 
-static int p4_can(const Snapshot *s, int x, int y, int allow_exit)
+static inline int in_attack_fan(int ax, int ay, int dir, int tx, int ty)
 {
-    if (!p4_in(s, x, y)) return 0;
-    if (s->terrain[y][x] == '#') return 0;
-    if (s->terrain[y][x] == 'E' && !allow_exit) return 0;
+    const int fx = tx - (ax + DX[dir]), fy = ty - (ay + DY[dir]);
+    return dir < 2 ? (fy == 0 && abs(fx) <= 1) : (fx == 0 && abs(fy) <= 1);
+}
+
+static inline int can_attack(int charge) { return charge >= 1; }
+static inline int is_armed(int player) { return can_attack(g_charge[player]) && !g_harmless[player]; }
+
+static inline int charge_after(int charge, int kind, int was_owner)
+{
+    if (kind == KIND_ATTACK) return !was_owner && can_attack(charge) ? charge - ATTACK_COST : charge;
+    if (kind >= 0) { charge += CHARGE_GAIN; if (charge > CHARGE_MAX) charge = CHARGE_MAX; }
+    return charge;
+}
+static int attack_charge_cost(int charge) { return can_attack(charge) ? CHARGE_VALUE[charge] - CHARGE_VALUE[charge - ATTACK_COST] : 0; }
+static int move_charge_gain(int charge) { return CHARGE_VALUE[charge_after(charge, KIND_MOVE, 1)] - CHARGE_VALUE[charge]; }
+
+/* =============================== 3. 입출력 및 타이머 =============================== */
+
+#ifdef _WIN32
+static LONGLONG g_t0, g_freq;
+static void timer_start(void)
+{
+    LARGE_INTEGER q;
+    QueryPerformanceFrequency(&q); g_freq = q.QuadPart;
+    QueryPerformanceCounter(&q); g_t0 = q.QuadPart;
+}
+static double elapsed_ms(void)
+{
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return (double)(now.QuadPart - g_t0) * 1000.0 / (double)g_freq;
+}
+#else
+static clock_t g_t0;
+static void timer_start(void) { g_t0 = clock(); }
+static double elapsed_ms(void) { return (double)(clock() - g_t0) * 1000.0 / (double)CLOCKS_PER_SEC; }
+#endif
+
+static FILE* safe_fopen(const char* path, const char* mode)
+{
+    FILE* f = NULL;
+#ifdef _WIN32
+    if (fopen_s(&f, path, mode) != 0) return NULL;
+#else
+    f = fopen(path, mode);
+#endif
+    return f;
+}
+
+static int memo_field_is_scene(int i) { return i >= MEMO_HEADER_FIELDS && i < MEMO_HEADER_FIELDS + STALL_SCENE_HISTORY; }
+
+static int ab_parse(const char* cursor, AbMemo* m)
+{
+    long v[AB_FIELDS];
+    char* end;
+    int i;
+    if (strncmp(cursor, AB_TAG, sizeof(AB_TAG) - 1)) return 0;
+    for (cursor += sizeof(AB_TAG) - 1, i = 0; i < AB_FIELDS; ++i, cursor = end) {
+        v[i] = strtol(cursor, &end, 10);
+        if (end == cursor) return 0;
+    }
+    m->turn = (int)v[0]; m->streak = (int)v[1]; m->approach = (int)v[2];
+    for (i = 0; i < PLAYER_COUNT; ++i) {
+        m->charge[i] = (int)v[3 + 3 * i];
+        m->chances[i] = (int)v[4 + 3 * i];
+        m->attacks[i] = (int)v[5 + 3 * i];
+    }
     return 1;
 }
 
-/* BFS. blk 가 NULL 이 아니면 blk 가 1 인 칸은 벽 취급, (bx,by) 도 벽 취급(음수면 없음) */
-static void p4_bfs(const Snapshot *s, Position src, int allow_exit, unsigned char blk[P4_N][P4_N],
-                   int bx, int by, int dist[P4_N][P4_N])
+static int memo_load(const char* path, StallMemo* m)
 {
-    Position q[P4_N * P4_N];
-    int head = 0, tail = 0, x, y, d;
-    for (y = 0; y < P4_N; ++y)
-        for (x = 0; x < P4_N; ++x) dist[y][x] = P4_INF;
-    if (!p4_in(s, src.x, src.y)) return;
-    dist[src.y][src.x] = 0;
-    q[tail++] = src;
+    FILE* file = safe_fopen(path, "r");
+    char line[1024], * cursor, * end;
+    long v[MEMO_FIELDS];
+    int i, ok;
+    if (!file) return 0;
+    ok = fgets(line, sizeof(line), file) && !strncmp(line, MEMO_TAG, 4);
+    for (cursor = line + 4, i = 0; ok && i < MEMO_FIELDS; ++i, cursor = end) {
+        v[i] = memo_field_is_scene(i) ? (long)strtoul(cursor, &end, 10) : strtol(cursor, &end, 10);
+        if (end == cursor) ok = 0;
+    }
+    fclose(file);
+    if (!ok) return 0;
+    g_ab_loaded = ab_parse(cursor, &g_ab);
+    m->turn = (int)v[0]; m->last_owner = (int)v[1]; m->ranked = (int)v[2];
+    m->no_progress = (int)v[3]; m->scene_next = (int)v[4]; m->pos_next = (int)v[5];
+    for (i = 0; i < STALL_SCENE_HISTORY; ++i) m->scenes[i] = (unsigned)v[MEMO_HEADER_FIELDS + i];
+    for (i = 0; i < STALL_POS_HISTORY; ++i) m->positions[i] = (int)v[MEMO_HEADER_FIELDS + STALL_SCENE_HISTORY + i];
+    return 1;
+}
+
+static void memo_save(const char* path, const StallMemo* m)
+{
+    FILE* file = safe_fopen(path, "w");
+    int i;
+    if (!file) return;
+    fprintf(file, MEMO_TAG "%d %d %d %d %d %d", m->turn, m->last_owner, m->ranked, m->no_progress, m->scene_next, m->pos_next);
+    for (i = 0; i < STALL_SCENE_HISTORY; ++i) fprintf(file, " %u", m->scenes[i]);
+    for (i = 0; i < STALL_POS_HISTORY; ++i) fprintf(file, " %d", m->positions[i]);
+    fprintf(file, AB_TAG " %d %d %d", g_ab.turn, g_ab.streak, g_ab.approach);
+    for (i = 0; i < PLAYER_COUNT; ++i) fprintf(file, " %d %d %d", g_ab.charge[i], g_ab.chances[i], g_ab.attacks[i]);
+    fputc('\n', file);
+    fclose(file);
+}
+
+/* ============================== 4. 맵·경로 및 우회 다익스트라 ============================== */
+
+static void bfs_fill_blocked(const Snapshot* s, int sx, int sy, int exit_open, int bx, int by, int dist[MAP_MAX][MAP_MAX])
+{
+    int qx[MAP_MAX * MAP_MAX], qy[MAP_MAX * MAP_MAX], head = 0, tail = 0, x, y, d;
+    for (y = 0; y < MAP_MAX; ++y) for (x = 0; x < MAP_MAX; ++x) dist[y][x] = UNREACHABLE;
+    if (!in_map(s, sx, sy)) return;
+    dist[sy][sx] = 0; qx[tail] = sx; qy[tail++] = sy;
     while (head < tail) {
-        Position c = q[head++];
-        for (d = 0; d < 4; ++d) {
-            int nx = c.x + p4dx[d], ny = c.y + p4dy[d];
-            if (!p4_can(s, nx, ny, allow_exit) || dist[ny][nx] != P4_INF) continue;
-            if (nx == bx && ny == by) continue;
-            if (blk && blk[ny][nx]) continue;
-            dist[ny][nx] = dist[c.y][c.x] + 1;
-            q[tail].x = nx; q[tail].y = ny; ++tail;
+        const int cx = qx[head], cy = qy[head++];
+        for (d = 0; d < DIR_COUNT; ++d) {
+            const int nx = cx + DX[d], ny = cy + DY[d];
+            if ((nx == bx && ny == by) || !walkable(s, nx, ny, exit_open) || dist[ny][nx] != UNREACHABLE) continue;
+            dist[ny][nx] = dist[cy][cx] + 1; qx[tail] = nx; qy[tail++] = ny;
         }
     }
 }
 
-static int p4_cheb(int ax, int ay, int bx, int by)
+static void bfs_fill(const Snapshot* s, int sx, int sy, int exit_open, int dist[MAP_MAX][MAP_MAX])
 {
-    int dx = abs(ax - bx), dy = abs(ay - by);
-    return dx > dy ? dx : dy;
+    bfs_fill_blocked(s, sx, sy, exit_open, -1, -1, dist);
 }
 
-/* 공격 방향 d 의 부채꼴(정면+양쪽 대각선)에 (px,py)가 들어가는가. 기준점 (ox,oy) */
-static int p4_in_fan(int ox, int oy, int d, int px, int py)
+static void analyze_map_topology(Turn* t)
 {
-    int ax = px - ox, ay = py - oy;
-    if (d == 0) return ay == -1 && abs(ax) <= 1;
-    if (d == 1) return ay == 1 && abs(ax) <= 1;
-    if (d == 2) return ax == -1 && abs(ay) <= 1;
-    return ax == 1 && abs(ay) <= 1;
+    const Snapshot* s = t->s;
+    int tmp[MAP_MAX][MAP_MAX], x, y, d;
+    int walkable_cnt = 0, open_cnt = 0;
+    const int base_ke = t->dist_exit[s->key.y][s->key.x];
+
+    memset(t->choke, 0, sizeof(t->choke));
+    memset(t->open_deg, 0, sizeof(t->open_deg));
+
+    for (y = 0; y < s->size; ++y) {
+        for (x = 0; x < s->size; ++x) {
+            int deg = 0;
+            if (s->terrain[y][x] == '#') continue;
+            ++walkable_cnt;
+            for (d = 0; d < DIR_COUNT; ++d) {
+                if (not_wall(s, x + DX[d], y + DY[d])) ++deg;
+            }
+            t->open_deg[y][x] = deg;
+            if (deg >= 3) ++open_cnt;
+
+            if (deg <= 3 && s->terrain[y][x] == ' ' && !(x == s->key.x && y == s->key.y)) {
+                bfs_fill_blocked(s, s->key.x, s->key.y, 1, x, y, tmp);
+                if (tmp[s->exit.y][s->exit.x] >= UNREACHABLE) {
+                    t->choke[y][x] = 15;
+                }
+                else if (base_ke < UNREACHABLE && tmp[s->exit.y][s->exit.x] > base_ke) {
+                    t->choke[y][x] = tmp[s->exit.y][s->exit.x] - base_ke;
+                }
+            }
+        }
+    }
+    t->openness = walkable_cnt > 0 ? (double)open_cnt / (double)walkable_cnt : 0.5;
 }
 
-/* 출구에서 퍼져 나가는 가중 거리. 칸에 들어가는 비용 = 1 + P4_PATH_RISK * 피격확률. 적이 선 칸은 못 지나간다.
-   피격 위험이 큰 입구 대신 지키는 적이 없는 입구로 돌아 들어가게 만든다. */
-static void p4_wdist(const Snapshot *s, double hit[P4_N][P4_N], double crowd[P4_N][P4_N], unsigned char occ[P4_N][P4_N], double out[P4_N][P4_N])
+static void build_bypass_exit_map(Turn* t)
 {
-    unsigned char done[P4_N][P4_N];
-    int x, y, d, i, n = s->size;
-    for (y = 0; y < P4_N; ++y) for (x = 0; x < P4_N; ++x) { out[y][x] = 1e9; done[y][x] = 0; }
-    out[s->exit.y][s->exit.x] = 0.0;
+    const Snapshot* s = t->s;
+    const int n = s->size;
+    unsigned char done[MAP_MAX][MAP_MAX];
+    int step_cost[MAP_MAX][MAP_MAX];
+    int x, y, i, d;
+
+    for (y = 0; y < MAP_MAX; ++y) {
+        for (x = 0; x < MAP_MAX; ++x) {
+            t->bypass_exit[y][x] = UNREACHABLE;
+            done[y][x] = 0;
+            step_cost[y][x] = 1;
+        }
+    }
+
+    for (y = 0; y < n; ++y) {
+        for (x = 0; x < n; ++x) {
+            int c = 1;
+            if (s->terrain[y][x] == '#') continue;
+            if (other_player_at(s, t->me, x, y)) {
+                c += BYPASS_ENEMY_OCC;
+                if (t->open_deg[y][x] <= 2) c += BYPASS_CORRIDOR_BLK;
+            }
+            if (t->danger[y][x] > 0) {
+                c += BYPASS_DANGER_COST * t->danger[y][x];
+                if (t->open_deg[y][x] <= 2) c += BYPASS_CORRIDOR_BLK;
+            }
+            step_cost[y][x] = c;
+        }
+    }
+
+    t->bypass_exit[s->exit.y][s->exit.x] = 0;
     for (i = 0; i < n * n; ++i) {
-        int bx = -1, by = -1; double best = 1e9;
-        for (y = 0; y < n; ++y) for (x = 0; x < n; ++x)
-            if (!done[y][x] && out[y][x] < best) { best = out[y][x]; bx = x; by = y; }
+        int bx = -1, by = -1, best = UNREACHABLE;
+        for (y = 0; y < n; ++y) {
+            for (x = 0; x < n; ++x) {
+                if (!done[y][x] && t->bypass_exit[y][x] < best) {
+                    best = t->bypass_exit[y][x];
+                    bx = x;
+                    by = y;
+                }
+            }
+        }
         if (bx < 0) break;
         done[by][bx] = 1;
-        for (d = 0; d < 4; ++d) {
-            int nx = bx + p4dx[d], ny = by + p4dy[d];
-            double c;
-            if (!p4_can(s, nx, ny, 0) || done[ny][nx] || occ[ny][nx]) continue;
-            c = best + 1.0 + P4_PATH_RISK * hit[by][bx] + P4_SIDE_W * crowd[by][bx];   /* ny,nx 에서 by,bx 로 들어가는 비용 */
-            if (c < out[ny][nx]) out[ny][nx] = c;
+
+        for (d = 0; d < DIR_COUNT; ++d) {
+            const int nx = bx + DX[d], ny = by + DY[d];
+            int nc;
+            if (!not_wall(s, nx, ny) || done[ny][nx]) continue;
+            nc = best + step_cost[ny][nx];
+            if (nc < t->bypass_exit[ny][nx]) t->bypass_exit[ny][nx] = nc;
         }
     }
 }
 
-/* ---------- 시간을 포함한 A* ----------
-   상태 = (칸, 걸음 수). 걸음 수 t 에 그 칸으로 들어갈 때의 비용 = 1 + asHit * (그 칸이 그 시점에 공격받을 확률).
-   공격받을 확률: 상대와 체비쇼프 거리 1 이내면 pa, 걸음 수 안에 붙을 수 있으면 pa * P4_AS_REACH.
-   휴리스틱은 위험을 뺀 BFS 거리(dE)라서 허용 가능(과대평가하지 않음). 열쇠를 든 선수는 가만히 있을 수 없으므로 매 걸음 이동한다. */
-typedef struct P4Node { float f, g; unsigned char x, y, t; } P4Node;
-
-static double p4_as_risk(const int *ex, const int *ey, int ne, int x, int y, int t)
+static int astar_cost(const Turn* t, int sx, int sy, int first_turn, int gx, int gy, int carrier,
+    const int reach[PLAYER_COUNT][MAP_MAX][MAP_MAX])
 {
-    double ok = 1.0, pa = P4_ATK_P / 100.0 * 0.6;
+    const Snapshot* s = t->s;
+    int g[MAP_MAX][MAP_MAX], step[MAP_MAX][MAP_MAX];
+    unsigned char closed[MAP_MAX][MAP_MAX], open[MAP_MAX][MAP_MAX];
+    const int n = s->size;
+    int x, y, d, e;
+    if (sx == gx && sy == gy) return 0;
+    for (y = 0; y < n; ++y) for (x = 0; x < n; ++x) { g[y][x] = UNREACHABLE; closed[y][x] = open[y][x] = 0; }
+    g[sy][sx] = 0; step[sy][sx] = first_turn; open[sy][sx] = 1;
+    for (;;) {
+        int bx = -1, by = -1, best_f = UNREACHABLE;
+        for (y = 0; y < n; ++y) for (x = 0; x < n; ++x)
+            if (open[y][x]) { const int f = g[y][x] + manhattan(x, y, gx, gy); if (f < best_f) { best_f = f; bx = x; by = y; } }
+        if (bx < 0) return UNREACHABLE;
+        if (bx == gx && by == gy) return g[by][bx];
+        open[by][bx] = 0; closed[by][bx] = 1;
+        for (d = 0; d < DIR_COUNT; ++d) {
+            const int nx = bx + DX[d], ny = by + DY[d], k = step[by][bx] + 1;
+            int c = 1;
+            if (!walkable(s, nx, ny, carrier) || closed[ny][nx]) continue;
+
+            if (other_player_at(s, t->me, nx, ny)) {
+                c += (t->open_deg[ny][nx] <= 2) ? (BYPASS_ENEMY_OCC + BYPASS_CORRIDOR_BLK) : 14;
+            }
+            if (k == 1) {
+                c += ASTAR_DANGER_NOW * t->danger[ny][nx];
+                if (t->danger[ny][nx] > 0 && t->open_deg[ny][nx] <= 2) c += BYPASS_CORRIDOR_BLK;
+            }
+            else if (k <= ASTAR_LOOKAHEAD) {
+                int threats = 0;
+                for (e = 0; e < PLAYER_COUNT; ++e) if (reach[e][ny][nx] <= k - 1) ++threats;
+                c += ASTAR_DANGER_AHEAD * threats * 2 / k;
+                if (threats > 0 && t->open_deg[ny][nx] <= 2) c += 8;
+            }
+            if (g[by][bx] + c < g[ny][nx]) { g[ny][nx] = g[by][bx] + c; step[ny][nx] = k; open[ny][nx] = 1; }
+        }
+    }
+}
+
+/* ================================ 5. 위험 및 생존 경로 판정 ================================ */
+
+static void add_threat_area(const Snapshot* s, int px, int py, int delta, int danger[MAP_MAX][MAP_MAX])
+{
+    int ox, oy;
+    for (oy = -1; oy <= 1; ++oy) for (ox = -1; ox <= 1; ++ox) {
+        const int cx = px + ox, cy = py + oy;
+        if ((!ox && !oy) || !not_wall(s, cx, cy)) continue;
+        if (delta < 0 && danger[cy][cx] <= 0) continue;
+        danger[cy][cx] += delta;
+    }
+}
+
+static void build_danger_map(Turn* t)
+{
+    const Snapshot* s = t->s;
     int i;
-    for (i = 0; i < ne; ++i) {
-        int ch = p4_cheb(x, y, ex[i], ey[i]);
-        if (ch <= 1) ok *= 1.0 - pa;
-        else if (ch <= t) ok *= 1.0 - pa * P4_AS_REACH;
+    memset(t->danger, 0, sizeof(t->danger));
+    for (i = 0; i < PLAYER_COUNT; ++i) {
+        if (i == t->me || s->players[i].hp <= 0 || !is_armed(i)) continue;
+        if (g_stall_level != STALL_NONE && i == s->key_owner) continue;
+        add_threat_area(s, s->players[i].pos.x, s->players[i].pos.y, +1, t->danger);
     }
-    return 1.0 - ok;
 }
 
-static double p4_astar(const Snapshot *s, int sx, int sy, int t0, int dE[P4_N][P4_N],
-                       unsigned char occ[P4_N][P4_N], const int *ex, const int *ey, int ne, double asHit, int exitFree)
+static void enemy_reach(const Snapshot* s, int me, int reach[PLAYER_COUNT][MAP_MAX][MAP_MAX])
 {
-    float gbest[P4_AS_T + 1][P4_N][P4_N];
-    P4Node heap[6000];
-    int n = 0, t, x, y;
-    for (t = t0; t <= P4_AS_T; ++t)
-        for (y = 0; y < s->size; ++y)
-            for (x = 0; x < s->size; ++x) gbest[t][y][x] = 1e9f;
-    gbest[t0][sy][sx] = 0.0f;
-    heap[n].f = (float)dE[sy][sx]; heap[n].g = 0.0f; heap[n].x = (unsigned char)sx; heap[n].y = (unsigned char)sy; heap[n].t = (unsigned char)t0; ++n;
-    while (n > 0) {
-        P4Node cur = heap[0];
-        int i = 0, d;
-        heap[0] = heap[--n];
-        for (;;) {   /* 힙 정리: 아래로 내리기 */
-            int l = 2 * i + 1, r = l + 1, m = i;
-            if (l < n && heap[l].f < heap[m].f) m = l;
-            if (r < n && heap[r].f < heap[m].f) m = r;
-            if (m == i) break;
-            { P4Node tmp = heap[i]; heap[i] = heap[m]; heap[m] = tmp; }
-            i = m;
+    int dist[MAP_MAX][MAP_MAX], e, x, y, ax, ay;
+    for (e = 0; e < PLAYER_COUNT; ++e) {
+        for (y = 0; y < MAP_MAX; ++y) for (x = 0; x < MAP_MAX; ++x) reach[e][y][x] = UNREACHABLE;
+        if (e == me || !is_active(s, e) || s->key_owner == e || g_harmless[e]) continue;
+        bfs_fill(s, s->players[e].pos.x, s->players[e].pos.y, 0, dist);
+        for (y = 0; y < s->size; ++y) for (x = 0; x < s->size; ++x) {
+            int best = UNREACHABLE;
+            if (s->terrain[y][x] == '#') continue;
+            for (ay = y - 1; ay <= y + 1; ++ay) for (ax = x - 1; ax <= x + 1; ++ax)
+                if ((ax != x || ay != y) && in_map(s, ax, ay) && dist[ay][ax] < best) best = dist[ay][ax];
+            if (best == 0 && !is_armed(e)) best = 1;
+            reach[e][y][x] = best;
         }
-        if (cur.g > gbest[cur.t][cur.y][cur.x]) continue;
-        if (s->terrain[cur.y][cur.x] == 'E') return cur.g;
-        if (cur.t >= P4_AS_T) continue;
-        for (d = 0; d < 4; ++d) {
-            int nx = cur.x + p4dx[d], ny = cur.y + p4dy[d], nt = cur.t + 1;
-            double c;
-            float ng;
-            if (!p4_can(s, nx, ny, 1) || dE[ny][nx] >= P4_INF) continue;
-            if (occ[ny][nx]) continue;
-            c = 1.0;
-            if (!(s->terrain[ny][nx] == 'E' && exitFree)) c += asHit * p4_as_risk(ex, ey, ne, nx, ny, nt);
-            ng = cur.g + (float)c;
-            if (ng >= gbest[nt][ny][nx] || n >= 5999) continue;
-            gbest[nt][ny][nx] = ng;
-            i = n++;
-            heap[i].f = ng + (float)dE[ny][nx]; heap[i].g = ng; heap[i].x = (unsigned char)nx; heap[i].y = (unsigned char)ny; heap[i].t = (unsigned char)nt;
-            while (i > 0 && heap[(i - 1) / 2].f > heap[i].f) {   /* 힙 정리: 위로 올리기 */
-                P4Node tmp = heap[i]; heap[i] = heap[(i - 1) / 2]; heap[(i - 1) / 2] = tmp;
-                i = (i - 1) / 2;
+    }
+}
+
+static int safe_path_from(const Snapshot* s, int me, int sx, int sy, int start_turn, const int reach[PLAYER_COUNT][MAP_MAX][MAP_MAX])
+{
+    unsigned char seen[2][MAP_MAX][MAP_MAX][2];
+    signed char first[2][MAP_MAX][MAP_MAX][2];
+    const int budget = s->players[me].hp - 1;
+    int turn, x, y, h, d, e, cur = 0;
+    if (budget < 0 || !in_map(s, sx, sy)) return -1;
+    memset(seen, 0, sizeof(seen));
+    seen[0][sy][sx][0] = 1;
+    first[0][sy][sx][0] = -1;
+    for (turn = 1; turn <= SAFE_PATH_MAX_TURNS; ++turn) {
+        const int nxt = cur ^ 1;
+        const int sim_turn = start_turn + turn;
+        int goal_dir = -1, any = 0;
+        memset(seen[nxt], 0, sizeof(seen[nxt]));
+        for (y = 0; y < s->size; ++y) for (x = 0; x < s->size; ++x) for (h = 0; h <= budget; ++h) {
+            if (!seen[cur][y][x][h]) continue;
+            for (d = 0; d < DIR_COUNT; ++d) {
+                const int nx = x + DX[d], ny = y + DY[d];
+                int hits = h;
+                if (!not_wall(s, nx, ny)) continue;
+                if (sim_turn == 1 && other_player_at(s, me, nx, ny)) continue;
+                for (e = 0; e < PLAYER_COUNT; ++e)
+                    if (reach[e][ny][nx] <= sim_turn - 1 && reach[e][ny][nx] <= SAFE_PATH_HORIZON) { ++hits; break; }
+                if (hits > budget) continue;
+                if (s->terrain[ny][nx] == 'E') { if (goal_dir < 0) goal_dir = turn == 1 ? d : first[cur][y][x][h]; continue; }
+                if (seen[nxt][ny][nx][hits]) continue;
+                seen[nxt][ny][nx][hits] = 1; any = 1;
+                first[nxt][ny][nx][hits] = (signed char)(turn == 1 ? d : first[cur][y][x][h]);
             }
         }
+        if (goal_dir >= 0) return goal_dir;
+        if (!any) return -1;
+        cur = nxt;
     }
-    return 1e9;
+    return -1;
 }
 
-Command P4_FN(const char *state_path)
+static int safe_path_first_step(const Snapshot* s, int me, const int reach[PLAYER_COUNT][MAP_MAX][MAP_MAX])
 {
-    static const int dummy = 0; /* (static 상태는 쓰지 않는다. 읽기 전용 상수) */
-    Snapshot s;
-    FILE *fp;
-    int dK[P4_N][P4_N], dE[P4_N][P4_N], dEb[P4_N][P4_N], dMe[P4_N][P4_N], dT[P4_N][P4_N], dC[P4_N][P4_N];
-    int dB[P4_N][P4_N];
-    unsigned char occ[P4_N][P4_N];
-    double pd[P4_N][P4_N];
-    double hit[P4_N][P4_N];
-    double dW[P4_N][P4_N];
-    static double crowdC[P4_N][P4_N];
-    int useW = 0, hold = 0, cautN = 0, bailOn = 0;
-    double pe[PLAYER_COUNT][P4_N][P4_N];
-    int alive[PLAYER_COUNT];
-    int myChg = 3;
-    Position me, carrierPos = {0, 0};
-    int i, x, y, d, c, carrying, keyFloor, carrier, myhp, nalive = 0, finished = 0;
-    int mode; /* 0 key go, 1 ambush near key, 2 intercept carrier, 3 carry */
-    double hitCost, bestScore = -1e18, wmul = 1.0;
-    Command best = COMMAND_ATTACK_UP;
-    int lvl[P4_N * 2];
-    static const int seatTab[6][4] = P4_SEAT_TABLE;
-    int seat, seatGo, seatStg, seatStx, seatHm;
-    int claimOn = 0;
-    int waitPick = 0;
-    int dropOK[4] = {0, 0, 0, 0}, bait = 0;
-    double asCost[4] = {0.0, 0.0, 0.0, 0.0};
-    int asOn = 0, ncOn = 0, ugOn = 0, crowdG = 0;
-    double hitBase;
-    P4Mem mem, memNew;
-    int memOK = 0, campers = 0, watchOn = 0;
-    char memPath[600];
-    (void)dummy;
+    return safe_path_from(s, me, s->players[me].pos.x, s->players[me].pos.y, 0, reach);
+}
 
-    fp = fopen(state_path, "r");
-    if (!fp) return COMMAND_ATTACK_UP;
-    i = snapshot_read(fp, &s);
-    fclose(fp);
-    if (!i) return COMMAND_ATTACK_UP;
-    if (s.size < 3 || s.size > MAP_MAX || s.self < 0 || s.self >= PLAYER_COUNT) return COMMAND_ATTACK_UP;
+static int tactical_key_drop(const Turn* t)
+{
+    const Snapshot* s = t->s;
+    int d, j, best_dir = -1, best_score = -1000000;
+    if (!t->carrier || t->escape_possible || g_stall_level != STALL_NONE) return -1;
 
-    memset(&mem, 0, sizeof(mem)); memset(&memNew, 0, sizeof(memNew));
-    if (P4_MEM && strlen(state_path) < sizeof(memPath) - 40) {
-        FILE *mf;
-        snprintf(memPath, sizeof(memPath), "%s.p4-%d-memory", state_path, s.self);
-        mf = fopen(memPath, "rb");
-        if (mf) {
-            memOK = fread(&mem, sizeof(mem), 1, mf) == 1;
-            fclose(mf);
-            if (memOK && (mem.magic != P4_MEM_MAGIC || mem.size != s.size || mem.self != s.self || mem.turn + 1 != s.turn)) memOK = 0;
+    for (d = 0; d < DIR_COUNT; ++d) {
+        const int nx = t->pos.x + DX[d], ny = t->pos.y + DY[d];
+        int min_enemy_dist = 100, score = 0;
+        if (!is_floor(s, nx, ny) || other_player_at(s, t->me, nx, ny)) continue;
+
+        for (j = 0; j < PLAYER_COUNT; ++j) {
+            int ed;
+            if (j == t->me || !is_active(s, j)) continue;
+            ed = manhattan(s->players[j].pos.x, s->players[j].pos.y, nx, ny);
+            if (ed < min_enemy_dist) min_enemy_dist = ed;
         }
-        memNew.magic = P4_MEM_MAGIC; memNew.turn = s.turn; memNew.self = s.self; memNew.size = s.size;
-        for (i = 0; i < PLAYER_COUNT; ++i) {
-            memNew.pos[i] = s.players[i].pos; memNew.hp[i] = s.players[i].hp; memNew.deaths[i] = s.players[i].deaths;
-            if (memOK && i != s.self && s.players[i].hp > 0 && mem.hp[i] > 0 && mem.deaths[i] == s.players[i].deaths &&
-                mem.pos[i].x == s.players[i].pos.x && mem.pos[i].y == s.players[i].pos.y)
-                memNew.still[i] = mem.still[i] < 10000 ? mem.still[i] + 1 : 10000;
-            else memNew.still[i] = 0;
+        if (min_enemy_dist <= 1) continue;
+
+        score += min_enemy_dist * 25;
+        score -= t->dist_exit[ny][nx] * 6;
+        if (t->open_deg[ny][nx] == 1) score += 30;
+        else if (t->open_deg[ny][nx] == 2) score += 12;
+        score -= t->danger[ny][nx] * 15;
+
+        if (score > best_score) {
+            best_score = score;
+            best_dir = d;
         }
     }
+    return best_dir >= 0 ? COMMAND_DROP_UP + best_dir : -1;
+}
 
-#if P4_SEATLESS
-    seat = 0; seatGo = seatTab[0][0]; seatStg = seatTab[0][1]; seatStx = seatTab[0][2]; seatHm = seatTab[0][3];
-#else
-    {   /* 시작 자리 번호 (맵 크기에 비례해 3x2로 나눈다) */
-        Position sp = s.players[s.self].spawn;
-        int cx = sp.x * 3 / s.size, cy = sp.y * 2 / s.size;
-        seat = (cy > 1 ? 1 : cy) * 3 + (cx > 2 ? 2 : cx);
-        seatGo = seatTab[seat][0]; seatStg = seatTab[seat][1]; seatStx = seatTab[seat][2]; seatHm = seatTab[seat][3];
-    }
-#endif
-    me = s.players[s.self].pos;
-    myhp = s.players[s.self].hp;
-    myChg = s.players[s.self].attack_charge;
-    carrier = s.key_owner;
-    carrying = carrier == s.self;
-    keyFloor = carrier < 0;
-    hitCost = myhp >= 2 ? P4_HIT_COST2 : P4_HIT_COST1;
-    if (carrying) hitCost *= P4_CARRY_HITMUL;
-    hitCost = hitCost * seatHm / 100.0;
-    if (P4_SAFE && myhp >= 2 && !(P4_SAFE_NC && carrying)) hitCost *= P4_SAFE_MUL;
-    /* 교착 방지: 매 턴 새 프로세스라 기억이 없으므로 게임 턴으로 인내심을 잰다. P4_URG_START 턴부터 위험 비용을 서서히 줄여서
-       출구를 지키는 적을 계속 피하다 600턴을 넘기는 일(탈출 못 하면 순위 없음)을 막는다. */
-    hitBase = hitCost;
-    if (s.turn > P4_URG_START && !(P4_CARRY_NOURG && carrying)) {
-        double u = 1.0 - (double)(s.turn - P4_URG_START) / P4_URG_SPAN;
-        hitCost *= u < P4_URG_MIN ? P4_URG_MIN : u;
-    }
+/* ================================ 6. 평가 ================================ */
 
-    memset(occ, 0, sizeof(occ));
+static int evaluate(const SearchCtx* c, const SimState* st, const SimState* root, int depth_left)
+{
+    const int me = c->me;
+    int v = 0, i;
+    if (st->escaped == me) return EVAL_WIN + depth_left * EVAL_WIN_PER_TURN_LEFT;
+    if (st->escaped >= 0) v -= EVAL_OTHER_ESCAPED;
+    if (!st->alive[me]) return v - EVAL_DEATH;
+    v -= EVAL_HP_LOSS * (root->hp[me] - st->hp[me]);
+    v += CHARGE_VALUE[st->charge[me]] - CHARGE_VALUE[root->charge[me]];
+    if (st->owner == me) v += EVAL_CARRY_BONUS - EXIT_DIST_WEIGHT * c->dist_exit[st->y[me]][st->x[me]];
+    else {
+        const int goal = c->dist_goal[st->y[me]][st->x[me]];
+        v -= GOAL_DIST_WEIGHT * (goal >= UNREACHABLE ? EVAL_FAR_DIST : goal);
+    }
     for (i = 0; i < PLAYER_COUNT; ++i) {
-        if (s.players[i].rank > 0) ++finished;
-        alive[i] = (i != s.self && s.players[i].hp > 0 && s.players[i].rank == 0);
-        if (alive[i]) {
-            ++nalive;
-            occ[s.players[i].pos.y][s.players[i].pos.x] = 1;
+        int hp_lost;
+        if (i == me || !root->alive[i]) continue;
+        hp_lost = root->hp[i] - (st->alive[i] ? st->hp[i] : 0);
+        if (root->owner == i) v += hp_lost * EVAL_HIT_OWNER + (st->owner != i && st->escaped != i ? EVAL_OWNER_DROPPED : 0);
+        else v += hp_lost * EVAL_HIT_OTHER;
+        if (st->alive[i] && abs(st->x[i] - st->x[me]) <= 1 && abs(st->y[i] - st->y[me]) <= 1 && st->owner != i)
+            v -= st->hp[me] == 1 ? EVAL_ADJ_HP1 : EVAL_ADJ_HP2;
+    }
+    return v;
+}
+
+/* ================================ 7. 탐색 (시뮬레이터 & 미니맥스) ================================ */
+
+static inline void read_intents(const Snapshot* s, SimState* st, const int cmd[PLAYER_COUNT], int owner0, Intents* in)
+{
+    int i;
+    for (i = 0; i < PLAYER_COUNT; ++i) {
+        int kind;
+        in->from_x[i] = in->to_x[i] = st->x[i]; in->from_y[i] = in->to_y[i] = st->y[i];
+        in->ok[i] = st->alive[i]; in->kind[i] = -1; in->hit[i] = 0;
+        if (!st->alive[i]) continue;
+        if (cmd[i] < 0 || cmd[i] >= ACTION_COUNT) { in->ok[i] = 0; continue; }
+        kind = in->kind[i] = kind_of(cmd[i]);
+        in->to_x[i] += DX[dir_of(cmd[i])]; in->to_y[i] += DY[dir_of(cmd[i])];
+        if (kind == KIND_ATTACK && (owner0 == i || !can_attack(st->charge[i]))) in->ok[i] = 0;
+        st->charge[i] = (signed char)charge_after(st->charge[i], kind, owner0 == i);
+        if (kind == KIND_ATTACK) continue;
+        if (!not_wall(s, in->to_x[i], in->to_y[i])) in->ok[i] = 0;
+        else if (kind == KIND_MOVE && s->terrain[in->to_y[i]][in->to_x[i]] == 'E' && owner0 != i) in->ok[i] = 0;
+        else if (kind == KIND_PICK && (owner0 != -1 || in->to_x[i] != st->key_x || in->to_y[i] != st->key_y)) in->ok[i] = 0;
+    }
+}
+
+static inline void cancel_same_destination(Intents* in)
+{
+    int cancel[PLAYER_COUNT] = { 0 }, i, j;
+    for (i = 0; i < PLAYER_COUNT; ++i) for (j = i + 1; j < PLAYER_COUNT; ++j)
+        if (in->ok[i] && in->ok[j] && in->to_x[i] == in->to_x[j] && in->to_y[i] == in->to_y[j] && in->kind[i] == in->kind[j] &&
+            (in->kind[i] == KIND_MOVE || in->kind[i] == KIND_PICK))
+            cancel[i] = cancel[j] = 1;
+    for (i = 0; i < PLAYER_COUNT; ++i) if (cancel[i]) in->ok[i] = 0;
+}
+
+static inline void cancel_blocked_moves(const SimState* st, Intents* in)
+{
+    int changed, i, j;
+    do {
+        changed = 0;
+        for (i = 0; i < PLAYER_COUNT; ++i) {
+            if (!in->ok[i] || in->kind[i] != KIND_MOVE) continue;
+            for (j = 0; j < PLAYER_COUNT; ++j)
+                if (i != j && st->alive[j] && in->to_x[i] == in->from_x[j] && in->to_y[i] == in->from_y[j] &&
+                    !(in->ok[j] && in->kind[j] == KIND_MOVE)) {
+                    in->ok[i] = 0; changed = 1; break;
+                }
+        }
+    } while (changed);
+}
+
+static inline void apply_moves_and_picks(SimState* st, Intents* in)
+{
+    int i;
+    for (i = 0; i < PLAYER_COUNT; ++i) {
+        if (!st->alive[i]) continue;
+        if (!in->ok[i]) { in->hit[i] = 1; continue; }
+        if (in->kind[i] == KIND_MOVE) { st->x[i] = (signed char)in->to_x[i]; st->y[i] = (signed char)in->to_y[i]; }
+        else if (in->kind[i] == KIND_PICK) st->owner = (signed char)i;
+    }
+}
+
+static inline void apply_attacks(const Snapshot* s, const SimState* st, const int cmd[PLAYER_COUNT], Intents* in)
+{
+    int i, j, k;
+    for (i = 0; i < PLAYER_COUNT; ++i) {
+        int spread_x;
+        if (!st->alive[i] || !in->ok[i] || in->kind[i] != KIND_ATTACK) continue;
+        spread_x = dir_of(cmd[i]) < 2;
+        for (k = -1; k <= 1; ++k) {
+            const int hx = in->to_x[i] + (spread_x ? k : 0), hy = in->to_y[i] + (spread_x ? 0 : k);
+            if (!not_wall(s, hx, hy)) continue;
+            for (j = 0; j < PLAYER_COUNT; ++j) if (j != i && st->alive[j] && st->x[j] == hx && st->y[j] == hy) in->hit[j] = 1;
         }
     }
-    if (carrier >= 0) carrierPos = s.players[carrier].pos;
+}
+
+static inline void apply_damage(const SearchCtx* c, SimState* st, const Intents* in)
+{
+    const Snapshot* s = c->s;
+    int i;
+    for (i = 0; i < PLAYER_COUNT; ++i) {
+        if (!st->alive[i] || !in->hit[i]) continue;
+        if (--st->hp[i] > 0) continue;
+        st->alive[i] = 0;
+        if (st->owner != i) continue;
+        st->owner = -1;
+        if (s->terrain[st->y[i]][st->x[i]] == 'E') { st->key_x = (signed char)s->key_start.x; st->key_y = (signed char)s->key_start.y; }
+        else { st->key_x = st->x[i]; st->key_y = st->y[i]; }
+        if (i == c->me) st->lost_key = 1;
+    }
+}
+
+static inline void apply_escape(const Snapshot* s, SimState* st)
+{
+    if (st->owner < 0 || !st->alive[st->owner] || s->terrain[st->y[st->owner]][st->x[st->owner]] != 'E') return;
+    st->escaped = st->owner; st->alive[st->owner] = 0; st->owner = -1;
+    st->key_x = (signed char)s->key_start.x; st->key_y = (signed char)s->key_start.y;
+}
+
+static void resolve_turn(const SearchCtx* c, SimState* st, const int cmd[PLAYER_COUNT])
+{
+    Intents in;
+    const int owner0 = st->owner;
+    st->escaped = -1; st->lost_key = 0;
+    read_intents(c->s, st, cmd, owner0, &in);
+    cancel_same_destination(&in);
+    cancel_blocked_moves(st, &in);
+    apply_moves_and_picks(st, &in);
+    apply_attacks(c->s, st, cmd, &in);
+    apply_damage(c, st, &in);
+    apply_escape(c->s, st);
+}
+
+static int enemy_options(const SearchCtx* c, const SimState* st, int e, int out[8])
+{
+    const Snapshot* s = c->s;
+    const int me = c->me;
+    int n = 0, d, m, best_me = UNREACHABLE, dir_me = -1, best_goal = UNREACHABLE, dir_goal = -1;
+    if (st->owner == e) {
+        for (d = 0; d < DIR_COUNT; ++d) {
+            const int nx = st->x[e] + DX[d], ny = st->y[e] + DY[d];
+            if (not_wall(s, nx, ny) && c->dist_exit[ny][nx] < c->dist_exit[st->y[e]][st->x[e]]) out[n++] = d;
+        }
+        if (!n) out[n++] = KIND_MOVE * DIR_COUNT + DIR_UP;
+        return n;
+    }
+    for (d = 0; d < DIR_COUNT && !g_harmless[e]; ++d) {
+        int hit = 0;
+        for (m = 0; m < 5 && !hit; ++m) {
+            const int px = st->x[me] + (m ? DX[m - 1] : 0), py = st->y[me] + (m ? DY[m - 1] : 0);
+            if (in_attack_fan(st->x[e], st->y[e], d, px, py)) hit = 1;
+        }
+        if (hit) out[n++] = KIND_ATTACK * DIR_COUNT + d;
+    }
+    for (d = 0; d < DIR_COUNT; ++d) {
+        const int nx = st->x[e] + DX[d], ny = st->y[e] + DY[d];
+        int to_me, to_goal;
+        if (!is_floor(s, nx, ny)) continue;
+        to_me = manhattan(nx, ny, st->x[me], st->y[me]);
+        if (to_me < best_me) { best_me = to_me; dir_me = d; }
+        to_goal = st->owner < 0 ? manhattan(nx, ny, st->key_x, st->key_y) : manhattan(nx, ny, s->exit.x, s->exit.y);
+        if (to_goal < best_goal) { best_goal = to_goal; dir_goal = d; }
+    }
+    if (dir_me >= 0) out[n++] = dir_me;
+    if (dir_goal >= 0 && dir_goal != dir_me) out[n++] = dir_goal;
+    if (st->owner < 0 && manhattan(st->x[e], st->y[e], st->key_x, st->key_y) == 1)
+        for (d = 0; d < DIR_COUNT; ++d)
+            if (st->x[e] + DX[d] == st->key_x && st->y[e] + DY[d] == st->key_y) out[n++] = KIND_PICK * DIR_COUNT + d;
+    out[n++] = REPLY_IDLE;
+    return n;
+}
+
+static int my_options(const SearchCtx* c, const SimState* st, int out[ACTION_COUNT])
+{
+    const Snapshot* s = c->s;
+    const int me = c->me;
+    int n = 0, d, i, enemy_near = 0;
+    for (d = 0; d < DIR_COUNT; ++d)
+        if (walkable(s, st->x[me] + DX[d], st->y[me] + DY[d], st->owner == me)) out[n++] = d;
     for (i = 0; i < PLAYER_COUNT; ++i)
-        if (alive[i] && abs(s.players[i].pos.x - s.exit.x) + abs(s.players[i].pos.y - s.exit.y) <= 3) ++crowdG;
-    if (P4_URG_GUARD && carrying && crowdG >= P4_UG_N && s.turn < P4_UG_UNTIL) { ugOn = 1; hitCost = hitBase; }
-
-    p4_bfs(&s, s.key, 0, NULL, -1, -1, dK);
-    p4_bfs(&s, s.exit, 1, NULL, -1, -1, dE);
-    p4_bfs(&s, s.exit, 1, occ, -1, -1, dEb);   /* 적을 벽으로 본 출구 거리 */
-    p4_bfs(&s, me, carrying, NULL, -1, -1, dMe);
-    if (carrier >= 0 && carrier != s.self) p4_bfs(&s, carrierPos, 1, NULL, -1, -1, dC);
-    else p4_bfs(&s, me, 0, NULL, -1, -1, dC);
-
-    if (P4_TOL && carrying && myhp >= 2 && dE[me.y][me.x] <= P4_RUSH_D) {   /* 한 대는 맞아도 살 수 있다: 위협이 적으면 피격 비용을 낮춰 밀고 들어간다 */
-        int nt = 0;
-        for (i = 0; i < PLAYER_COUNT; ++i)
-            if (alive[i] && s.players[i].attack_charge >= 1 && p4_cheb(me.x, me.y, s.players[i].pos.x, s.players[i].pos.y) <= 3) ++nt;
-        if (nt <= P4_RUSH_N) hitCost *= P4_RUSH_MUL;
-    }
-
-    /* ---------- 적 행동 예측 ---------- */
-    memset(pd, 0, sizeof(pd));
-    memset(hit, 0, sizeof(hit));
-    memset(pe, 0, sizeof(pe));
-    for (i = 0; i < PLAYER_COUNT; ++i) {
-        Position e;
-        int k, bestd = P4_INF, nbest = 0, nvalid = 0, here;
-        int valid[4], dist[4], ecarry;
-        double w[5];
-        if (!alive[i]) continue;
-        e = s.players[i].pos;
-        ecarry = (carrier == i);
-        for (d = 0; d < 4; ++d) {
-            int nx = e.x + p4dx[d], ny = e.y + p4dy[d];
-            valid[d] = p4_can(&s, nx, ny, ecarry);
-            dist[d] = P4_INF;
-            if (!valid[d]) continue;
-            ++nvalid;
-            if (ecarry) dist[d] = dE[ny][nx];
-            else if (keyFloor) dist[d] = dK[ny][nx];
-            else dist[d] = dC[ny][nx] <= 3 ? dC[ny][nx] : dE[ny][nx];
-            if (dist[d] < bestd) bestd = dist[d];
-        }
-        for (d = 0; d < 4; ++d) if (valid[d] && dist[d] == bestd) ++nbest;
-        if (ecarry) here = dE[e.y][e.x];
-        else if (keyFloor) here = dK[e.y][e.x];
-        else here = dC[e.y][e.x] <= 3 ? dC[e.y][e.x] : dE[e.y][e.x];
-        for (k = 0; k < 5; ++k) w[k] = 0.0;
-        if (nvalid == 0) w[4] = 1.0;
-        else if (ecarry) {                       /* 소유자는 출구로 간다 */
-            w[4] = 0.05;
-            for (d = 0; d < 4; ++d) {
-                if (!valid[d]) continue;
-                if (dist[d] == bestd && bestd < here) w[d] = 0.85 / (nbest ? nbest : 1);
-                else w[d] = 0.10 / nvalid;
-            }
-        } else if (keyFloor && here == 1) {      /* 열쇠 줍는 자리 */
-            w[4] = 0.85;
-            for (d = 0; d < 4; ++d) if (valid[d]) w[d] = 0.15 / nvalid;
-        } else {
-            w[4] = 0.28;
-            for (d = 0; d < 4; ++d) {
-                if (!valid[d]) continue;
-                if (dist[d] == bestd && bestd < here) w[d] = 0.57 / (nbest ? nbest : 1);
-                else w[d] = 0.15 / nvalid;
-            }
-        }
-        if (P4_MEM && memOK && !ecarry && memNew.still[i] >= P4_MEM_STILL && nvalid > 0) {   /* 서 있는 상대는 이번 턴도 서 있을 가능성이 높다 */
-            double rest = 1.0 - w[4], f = rest > 1e-9 ? (1.0 - P4_MEM_STAY) / rest : 0.0;
-            for (k = 0; k < 4; ++k) w[k] *= f;
-            w[4] = P4_MEM_STAY;
-        }
-        for (k = 0; k < 5; ++k) {
-            int nx = e.x, ny = e.y;
-            if (w[k] <= 0.0) continue;
-            if (k < 4) { nx += p4dx[k]; ny += p4dy[k]; }
-            if (!(P4_CARRIER_SAFE && ecarry)) pd[ny][nx] += w[k];
-            pe[i][ny][nx] += w[k];
-        }
-        if (!ecarry && s.players[i].attack_charge >= 1) {   /* 충전 0인 상대는 공격이 취소되므로 위험 없음. 열쇠 소유자는 공격할 수 없다. 나머지는 8칸 중 일부를 확률로 친다 */
-            double pa = P4_ATK_P / 100.0;
-            for (y = e.y - 1; y <= e.y + 1; ++y)
-                for (x = e.x - 1; x <= e.x + 1; ++x) {
-                    if (!p4_in(&s, x, y) || (x == e.x && y == e.y) || s.terrain[y][x] == '#') continue;
-                    hit[y][x] = 1.0 - (1.0 - hit[y][x]) * (1.0 - pa * (carrying ? P4_CARRY_PA : 0.6));
-                }
+        if (i != me && st->alive[i] &&
+            abs(st->x[i] - st->x[me]) <= ATTACK_CONSIDER_RANGE &&
+            abs(st->y[i] - st->y[me]) <= ATTACK_CONSIDER_RANGE) enemy_near = 1;
+    if (st->owner != me && can_attack(st->charge[me]) && enemy_near) {
+        for (d = 0; d < DIR_COUNT; ++d) {
+            if (not_wall(s, st->x[me] + DX[d], st->y[me] + DY[d]))
+                out[n++] = KIND_ATTACK * DIR_COUNT + d;
         }
     }
+    if (st->owner < 0)
+        for (d = 0; d < DIR_COUNT; ++d)
+            if (st->x[me] + DX[d] == st->key_x && st->y[me] + DY[d] == st->key_y) out[n++] = KIND_PICK * DIR_COUNT + d;
+    return n;
+}
 
-    /* ---------- 모드와 목표 ---------- */
-    if (carrying) {
-        mode = 3;
-        memcpy(dT, dEb[me.y][me.x] < P4_INF ? dEb : dE, sizeof(dT));
-        memset(crowdC, 0, sizeof(crowdC));
-        if (P4_SIDE) {
-            for (i = 0; i < PLAYER_COUNT; ++i) {
-                double wgt;
-                if (!alive[i]) continue;
-                wgt = dE[s.players[i].pos.y][s.players[i].pos.x] <= 5 ? P4_SIDE_EXIT : 1.0;
-                for (y = s.players[i].pos.y - P4_SIDE_R; y <= s.players[i].pos.y + P4_SIDE_R; ++y)
-                    for (x = s.players[i].pos.x - P4_SIDE_R; x <= s.players[i].pos.x + P4_SIDE_R; ++x) {
-                        int ch;
-                        if (!p4_in(&s, x, y)) continue;
-                        ch = p4_cheb(x, y, s.players[i].pos.x, s.players[i].pos.y);
-                        crowdC[y][x] += wgt * (double)(P4_SIDE_R + 1 - ch) / (double)(P4_SIDE_R + 1);
-                    }
-            }
-        }
-        p4_wdist(&s, hit, crowdC, occ, dW);
-        useW = P4_PATH_RISK > 0.0 && dW[me.y][me.x] < 1e8;
-        if (P4_TX && dE[me.y][me.x] < P4_INF) {
-            static double PE_[PLAYER_COUNT][P4_N][P4_N], PN_[PLAYER_COUNT][P4_N][P4_N];
-            static double RK[P4_TX_H + 2][P4_N][P4_N], CL[P4_TX_H + 2][P4_N][P4_N], WV[2][P4_N][P4_N];
-            double pa = P4_ATK_P / 100.0 * P4_CARRY_PA;
-            int t, ex, ey, c0;
-            memset(PE_, 0, sizeof(PE_));
-            for (i = 0; i < PLAYER_COUNT; ++i) if (alive[i] && carrier != i) PE_[i][s.players[i].pos.y][s.players[i].pos.x] = 1.0;
-            for (t = 1; t <= P4_TX_H; ++t) {
-                /* 이번 턴 시작 시점 분포(PE_)로 피격 확률을 계산한다 */
-                for (y = 0; y < s.size; ++y)
-                    for (x = 0; x < s.size; ++x) {
-                        double q = 1.0;
-                        RK[t][y][x] = 0.0;
-                        if (s.terrain[y][x] == '#') continue;
-                        for (i = 0; i < PLAYER_COUNT; ++i) {
-                            double m = 0.0; int yy, xx;
-                            if (!alive[i] || carrier == i) continue;
-                            if (!(s.players[i].attack_charge >= 1 || t >= 2)) continue;   /* 충전 0이면 이번 턴은 공격 불가, 다음 턴부터 가능 */
-                            for (yy = y - 1; yy <= y + 1; ++yy) for (xx = x - 1; xx <= x + 1; ++xx)
-                                if (p4_in(&s, xx, yy) && !(xx == x && yy == y)) m += PE_[i][yy][xx];
-                            q *= 1.0 - pa * (m > 1.0 ? 1.0 : m);
-                        }
-                        RK[t][y][x] = 1.0 - q;
-                    }
-                /* 상대 위치 분포를 한 턴 진행시킨다 */
-                memset(PN_, 0, sizeof(PN_));
-                for (i = 0; i < PLAYER_COUNT; ++i) {
-                    if (!alive[i] || carrier == i) continue;
-                    for (ey = 0; ey < s.size; ++ey)
-                        for (ex = 0; ex < s.size; ++ex) {
-                            double mass = PE_[i][ey][ex], w[5], sum = 0.0;
-                            int valid[4], dist[4], nvalid = 0, bestd = P4_INF, nbest = 0, here, d, k;
-                            if (mass < 1e-4) continue;
-                            for (d = 0; d < 4; ++d) {
-                                int nx = ex + p4dx[d], ny = ey + p4dy[d];
-                                valid[d] = p4_can(&s, nx, ny, 0); dist[d] = P4_INF;
-                                if (!valid[d]) continue;
-                                ++nvalid;
-                                dist[d] = dC[ny][nx] <= 3 ? dC[ny][nx] : dE[ny][nx];
-                                if (dist[d] < bestd) bestd = dist[d];
-                            }
-                            for (d = 0; d < 4; ++d) if (valid[d] && dist[d] == bestd) ++nbest;
-                            here = dC[ey][ex] <= 3 ? dC[ey][ex] : dE[ey][ex];
-                            for (k = 0; k < 5; ++k) w[k] = 0.0;
-                            if (nvalid == 0) w[4] = 1.0;
-                            else if (bestd >= here) { w[4] = 0.7; for (d = 0; d < 4; ++d) if (valid[d]) w[d] = 0.3 / nvalid; }   /* 도착한 상대는 대체로 머문다 */
-                            else {
-                                w[4] = 0.28;
-                                for (d = 0; d < 4; ++d) {
-                                    if (!valid[d]) continue;
-                                    w[d] = (dist[d] == bestd) ? 0.57 / (nbest ? nbest : 1) : 0.15 / nvalid;
-                                }
-                            }
-                            for (k = 0; k < 5; ++k) sum += w[k];
-                            for (k = 0; k < 5; ++k) {
-                                int nx = ex, ny = ey;
-                                if (w[k] <= 0.0) continue;
-                                if (k < 4) { nx += p4dx[k]; ny += p4dy[k]; }
-                                PN_[i][ny][nx] += mass * w[k] / sum;
-                            }
-                        }
-                }
-                memcpy(PE_, PN_, sizeof(PE_));
-                for (y = 0; y < s.size; ++y)
-                    for (x = 0; x < s.size; ++x) {
-                        double q = 1.0;
-                        for (i = 0; i < PLAYER_COUNT; ++i) if (alive[i] && carrier != i) q *= 1.0 - (PE_[i][y][x] > 1.0 ? 1.0 : PE_[i][y][x]);
-                        CL[t][y][x] = 1.0 - q;
-                    }
-            }
-            /* 뒤에서부터 계산: WV[t][칸] = t턴 끝에 그 칸에 있을 때 출구까지 남은 비용 */
-            c0 = P4_TX_H & 1;
-            for (y = 0; y < s.size; ++y) for (x = 0; x < s.size; ++x) WV[c0][y][x] = dEb[y][x] < P4_INF ? (double)dEb[y][x] : 1e9;
-            for (t = P4_TX_H - 1; t >= 1; --t) {
-                int cur = t & 1, nxt = cur ^ 1;
-                for (y = 0; y < s.size; ++y)
-                    for (x = 0; x < s.size; ++x) {
-                        double best = 1e9; int d;
-                        if (s.terrain[y][x] == '#') { WV[cur][y][x] = 1e9; continue; }
-                        if (s.terrain[y][x] == 'E') { WV[cur][y][x] = 0.0; continue; }
-                        for (d = 0; d < 4; ++d) {
-                            int nx = x + p4dx[d], ny = y + p4dy[d];
-                            double c;
-                            if (!p4_can(&s, nx, ny, 1)) continue;
-                            c = 1.0 + P4_TX_RISK * RK[t + 1][ny][nx] + P4_TX_COL * CL[t + 1][ny][nx] + WV[nxt][ny][nx];
-                            if (c < best) best = c;
-                        }
-                        WV[cur][y][x] = best;
-                    }
-            }
-            for (y = 0; y < s.size; ++y) for (x = 0; x < s.size; ++x) dW[y][x] = (s.terrain[y][x] == '#') ? 1e9 : WV[1 & 1][y][x];
-            useW = dW[me.y][me.x] < 1e8;
-        }
-        if ((s.turn < P4_HOLD_UNTIL || ugOn || (P4_MEM && s.turn < P4_MEM_UNTIL) || (P4_DP && s.turn < P4_DP_UNTIL)) && dE[me.y][me.x] < P4_INF) {   /* 출구 근처에 상대가 몰려 있으면 입구 앞에서 기다린다 */
-            int crowd = 0;
-            for (i = 0; i < PLAYER_COUNT; ++i)
-                if (alive[i] && abs(s.players[i].pos.x - s.exit.x) + abs(s.players[i].pos.y - s.exit.y) <= 3) ++crowd;
-            hold = crowd >= (myhp <= 1 ? P4_CROWD1 : P4_CROWD);
-            if (P4_TOL) {   /* 공격 충전이 없는 지킴이는 덜 센다 */
-                double cw = 0.0;
-                for (i = 0; i < PLAYER_COUNT; ++i)
-                    if (alive[i] && abs(s.players[i].pos.x - s.exit.x) + abs(s.players[i].pos.y - s.exit.y) <= 3)
-                        cw += s.players[i].attack_charge >= 1 ? 1.0 : P4_TOL_W0;
-                hold = cw >= (myhp <= 1 ? P4_CROWD1 : P4_CROWD) - 1e-9;
-            }
-            if (P4_MEM && memOK && s.turn < P4_MEM_UNTIL) {
-                for (i = 0; i < PLAYER_COUNT; ++i)
-                    if (alive[i] && memNew.still[i] >= P4_MEM_STILL && abs(s.players[i].pos.x - s.exit.x) + abs(s.players[i].pos.y - s.exit.y) <= 3) ++campers;
-                if (campers >= P4_MEM_CAMP) hold = 1;
-            }
-            if (P4_DP && s.turn < P4_DP_UNTIL) {
-                double eff = 0.0; int out = 0;
-                for (i = 0; i < PLAYER_COUNT; ++i) {
-                    if (i == s.self || s.players[i].rank != 0) continue;
-                    if (s.players[i].hp <= 0) { if (s.players[i].rest >= 4) ++out; continue; }
-                    if (abs(s.players[i].pos.x - s.exit.x) + abs(s.players[i].pos.y - s.exit.y) > 3) continue;
-                    eff += s.players[i].hp <= 1 ? P4_DP_W1 : (s.players[i].deaths >= 2 ? P4_DP_W2 : 1.0);
-                }
-                /* 쉬는 상대가 많으면 지금이 틈: 출구 근처 가중 위협이 2 미만이면 대기하지 않는다. 틈이 아니면 가중 위협 1 이상일 때 기다린다 */
-                if (out >= P4_DP_OUT) hold = eff >= 2.0 - 1e-9;
-                else hold = hold || eff >= (myhp <= 1 ? 1.0 : 2.0) - 1e-9;
-            }
-            if (ugOn && crowd >= P4_UG_N) hold = 1;
-        }
-    } else if (keyFloor) {
-        int myEta = dK[me.y][me.x] < 1 ? 2 : dK[me.y][me.x], minEta = P4_INF, bonus, idle;
+static int pick_reply_set(const SearchCtx* c, const SimState* st, int set[3])
+{
+    const int me = c->me;
+    int n = 0, k, i, j;
+    if (st->owner >= 0 && st->owner != me && st->alive[st->owner]) set[n++] = st->owner;
+    for (k = 0; k < MM_REPLY_ENEMIES; ++k) {
+        int best = -1, best_dist = MM_REPLY_RANGE;
         for (i = 0; i < PLAYER_COUNT; ++i) {
-            int eta;
-            if (i == s.self || s.players[i].rank != 0) continue;
-            if (s.players[i].hp > 0) {
-                eta = dK[s.players[i].pos.y][s.players[i].pos.x];
-                if (eta < 1) eta = 2;
-            } else {
-                int rest = (int)(s.players[i].rest > 50 ? 50 : s.players[i].rest);
-                eta = rest + 1 + dK[s.players[i].spawn.y][s.players[i].spawn.x];
-            }
-            if (eta < minEta) minEta = eta;
+            int dist, used = 0;
+            if (i == me || !st->alive[i]) continue;
+            for (j = 0; j < n; ++j) if (set[j] == i) used = 1;
+            if (used) continue;
+            dist = abs(st->x[i] - st->x[me]);
+            if (abs(st->y[i] - st->y[me]) > dist) dist = abs(st->y[i] - st->y[me]);
+            if (dist < best_dist) { best_dist = dist; best = i; }
         }
-        idle = KEY_RESPAWN_TURNS - s.key_respawn_remaining;
-        if (idle < 0) idle = 0;
-        bonus = P4_GO_BIAS + seatGo + idle / P4_IDLE_DIV + s.turn / P4_PATIENCE + finished;
-        mode = (minEta - myEta + bonus >= 0 || nalive == 0) ? 0 : 1;
-        if (P4_WATCH && finished < P4_WATCH_FIN && s.turn < P4_WATCH_UNTIL && nalive > 0 && dE[me.y][me.x] < P4_INF) {
-            if (minEta - myEta - P4_WATCH_MARGIN >= 0) mode = 0;   /* 확실히 앞서면 줍는다 */
-            else { mode = 1; watchOn = 1; }
-        }
-        if (P4_WAIT && ((P4_WAIT_MASK >> seat) & 1) && s.turn < P4_WAIT_UNTIL) {
-            static const int waitN[6] = P4_WAIT_NTAB;
-            double guards = 0.0;
-            for (i = 0; i < PLAYER_COUNT; ++i)
-                if (alive[i] && dE[s.players[i].pos.y][s.players[i].pos.x] <= P4_WAIT_R)
-                    guards += s.players[i].hp >= 2 ? 1.0 : P4_WAIT_W1;
-            if (guards >= waitN[seat] - 1e-9) { waitPick = 1; mode = 1; }
-        }
-        memcpy(dT, dK, sizeof(dT));
-    } else {
-        /* 남이 열쇠를 들었다: 소유자의 출구 최단 경로 위에서 먼저 자리 잡기 */
-        int dEc = dE[carrierPos.y][carrierPos.x];
-        double bestV = -1e18;
-        int sx = -1, sy = -1, px, py;
-        mode = 2;
-        if (P4_WATCH && finished < P4_WATCH_FIN && s.turn < P4_WATCH_UNTIL && dE[me.y][me.x] < P4_INF) { mode = 1; watchOn = 1; }
-        memset(lvl, 0, sizeof(lvl));
-        for (py = 0; py < s.size; ++py)
-            for (px = 0; px < s.size; ++px)
-                if (dC[py][px] < P4_INF && dE[py][px] < P4_INF && dC[py][px] + dE[py][px] == dEc && s.terrain[py][px] != 'E'
-                    && !(px == carrierPos.x && py == carrierPos.y) && dC[py][px] < P4_N * 2)
-                    lvl[dC[py][px]]++;
-        if (s.turn < P4_CHASE_TURN && dEc < P4_INF) {
-            for (py = 0; py < s.size; ++py)
-                for (px = 0; px < s.size; ++px) {
-                    int tc, gain, nb;
-                    if (dC[py][px] >= P4_INF || dE[py][px] >= P4_INF || dC[py][px] + dE[py][px] != dEc) continue;
-                    if (s.terrain[py][px] == 'E' || (px == carrierPos.x && py == carrierPos.y)) continue;
-                    tc = dC[py][px];
-                    /* (a) 그 칸 위에 서서 막기: 막았을 때 소유자의 우회 거리 증가 */
-                    if (dMe[py][px] <= tc - 1) {
-                        p4_bfs(&s, carrierPos, 1, NULL, px, py, dB);
-                        gain = dB[s.exit.y][s.exit.x] >= P4_INF ? 10 : dB[s.exit.y][s.exit.x] - dEc;
-                        if (gain > 0) {
-                            double v = P4_BLOCK_W * (gain > 8 ? 8 : gain) - 1.0 * dMe[py][px] - 0.7 * (tc - 1 - dMe[py][px]);
-                            if (v > bestV) { bestV = v; sx = px; sy = py; }
-                        }
-                    }
-                    /* (b) 경로 칸 옆에 서서 그 칸을 부채꼴로 덮기 */
-                    for (nb = 0; nb < 8; ++nb) {
-                        int ox = px + (nb < 4 ? p4dx[nb] : (nb == 4 || nb == 6 ? -1 : 1));
-                        int oy = py + (nb < 4 ? p4dy[nb] : (nb == 4 || nb == 5 ? -1 : 1));
-                        double v;
-                        if (!p4_can(&s, ox, oy, 0)) continue;
-                        if (dMe[oy][ox] > tc - 1) continue;
-                        v = P4_AMBUSH_V / (double)(lvl[tc] > 0 ? lvl[tc] : 1) - 1.0 * dMe[oy][ox] - 0.7 * (tc - 1 - dMe[oy][ox]);
-                        if (v > bestV) { bestV = v; sx = ox; sy = oy; }
-                    }
-                }
-        }
-        if (sx >= 0) {
-            Position t; t.x = sx; t.y = sy;
-            p4_bfs(&s, t, 0, NULL, -1, -1, dT);
-        } else {
-            memcpy(dT, dC, sizeof(dT));   /* 선점 불가: 직접 쫓는다 */
-            if (P4_NOCHASE && ((P4_NC_MASK >> seat) & 1) && s.turn < P4_CHASE_TURN && dE[me.y][me.x] < P4_INF) ncOn = 1;
-        }
+        if (best >= 0) set[n++] = best;
     }
+    return n;
+}
 
-    if (!carrying) {
-        if ((watchOn || (P4_CLAIM && mode == 1 && ((P4_CLAIM_MASK >> seat) & 1))) && dE[me.y][me.x] < P4_INF) {
-            /* 출구 근처에서 가장 덜 붐비는 칸을 고른다. 상대가 서 있는 칸은 못 들어간다 */
-            double bv = -1e18; int cx = -1, cy = -1, px, py;
-            for (py = 0; py < s.size; ++py)
-                for (px = 0; px < s.size; ++px) {
-                    double v = 0.0; int e;
-                    if (dE[py][px] < 1 || s.terrain[py][px] == 'E' || occ[py][px] || dMe[py][px] >= P4_INF) continue;
-                    if (watchOn ? (dE[py][px] < P4_WATCH_MIN || dE[py][px] > P4_WATCH_MAX) : dE[py][px] > P4_CLAIM_R) continue;
-                    for (e = 0; e < PLAYER_COUNT; ++e) {
-                        int ch;
-                        if (!alive[e]) continue;
-                        ch = p4_cheb(px, py, s.players[e].pos.x, s.players[e].pos.y);
-                        if (ch <= 2) v -= P4_CLAIM_CW * (3 - ch) / 3.0;
-                    }
-                    if (watchOn) {
-                        int op = 0, ox2, oy2;
-                        for (oy2 = py - 1; oy2 <= py + 1; ++oy2) for (ox2 = px - 1; ox2 <= px + 1; ++ox2)
-                            if (p4_in(&s, ox2, oy2) && s.terrain[oy2][ox2] != '#') ++op;
-                        v -= 1.0 * abs(dE[py][px] - P4_WATCH_PREF) + 0.4 * op + 6.0 * hit[py][px];   /* 가깝고 막힌 곳, 상대 공격 후보 칸은 피한다 */
-                    } else if (dE[py][px] == 1) v += P4_CLAIM_ADJ;
-                    v -= P4_CLAIM_DW * dMe[py][px];
-                    if (v > bv) { bv = v; cx = px; cy = py; }
-                }
-            if (cx >= 0) {
-                Position t; t.x = cx; t.y = cy;
-                p4_bfs(&s, t, 0, NULL, -1, -1, dT);
-                claimOn = 1;
-            }
-        }
-        if (P4_BLOCK && mode == 1 && !claimOn && !watchOn && s.turn < P4_BLK_UNTIL && nalive > 0 && dE[me.y][me.x] < P4_INF) {
-            /* 칸 하나를 막았을 때 상대 위치들과 열쇠 자리에서 출구로 가는 길이 얼마나 늘어나는지로 막을 자리를 고른다 */
-            static int dBk[P4_N][P4_N];
-            double bv = 0.5; int cx = -1, cy = -1, px, py;
-            for (py = 0; py < s.size; ++py)
-                for (px = 0; px < s.size; ++px) {
-                    double v = 0.0; int e, add;
-                    if (dE[py][px] < 1 || dE[py][px] > P4_BLK_R || s.terrain[py][px] == 'E' || occ[py][px] || dMe[py][px] >= P4_INF) continue;
-                    if (px == s.key.x && py == s.key.y) continue;
-                    p4_bfs(&s, s.exit, 1, NULL, px, py, dBk);
-                    for (e = 0; e < PLAYER_COUNT; ++e) {
-                        int ex, ey;
-                        if (!alive[e]) continue;
-                        ex = s.players[e].pos.x; ey = s.players[e].pos.y;
-                        add = (dBk[ey][ex] >= P4_INF ? 20 : (dBk[ey][ex] > 20 ? 20 : dBk[ey][ex])) - (dE[ey][ex] > 20 ? 20 : dE[ey][ex]);
-                        if (add > 0) v += P4_BLK_W * add;
-                    }
-                    if (keyFloor) {
-                        add = (dBk[s.key.y][s.key.x] >= P4_INF ? 20 : (dBk[s.key.y][s.key.x] > 20 ? 20 : dBk[s.key.y][s.key.x])) - (dE[s.key.y][s.key.x] > 20 ? 20 : dE[s.key.y][s.key.x]);
-                        if (add > 0) v += P4_BLK_KEYW * P4_BLK_W * add;
-                    }
-                    if (v <= 0.0) continue;
-                    v -= P4_CLAIM_DW * dMe[py][px] + 6.0 * hit[py][px];
-                    if (v > bv) { bv = v; cx = px; cy = py; }
-                }
-            if (cx >= 0) {
-                Position t; t.x = cx; t.y = cy;
-                p4_bfs(&s, t, 0, NULL, -1, -1, dT);
-                claimOn = 1;
-            }
-        }
+static inline int idle_reply(const SearchCtx* c, const SimState* st, int e)
+{
+    int d;
+    if (st->owner == e) return KIND_MOVE * DIR_COUNT + DIR_UP;
+    for (d = 0; d < DIR_COUNT; ++d) {
+        const int fx = st->x[e] + DX[d], fy = st->y[e] + DY[d];
+        if (abs(fx - st->x[c->me]) > 2 || abs(fy - st->y[c->me]) > 2) return KIND_ATTACK * DIR_COUNT + d;
     }
+    return KIND_ATTACK * DIR_COUNT + DIR_UP;
+}
 
-    /* 열쇠를 든 채 오래 못 나가면 전진 이득을 키운다(위험을 감수하고서라도 출구로) */
-    if (mode == 3 && s.turn > P4_URG_START && !ugOn) {
-        wmul = 1.0 + (double)(s.turn - P4_URG_START) / P4_URG_PROG;
-        if (wmul > P4_URG_WMAX) wmul = P4_URG_WMAX;
+static inline void build_joint_command(const SearchCtx* c, const SimState* st, const int set[3], int set_count,
+    int options[3][8], const int idx[3], int my_cmd, int cmd[PLAYER_COUNT])
+{
+    int i, j;
+    for (i = 0; i < PLAYER_COUNT; ++i) cmd[i] = KIND_ATTACK * DIR_COUNT + DIR_UP;
+    cmd[c->me] = my_cmd;
+    for (j = 0; j < set_count; ++j) {
+        const int o = options[j][idx[j]];
+        cmd[set[j]] = o == REPLY_IDLE ? idle_reply(c, st, set[j]) : o;
     }
+    for (i = 0; i < PLAYER_COUNT; ++i) if (i != c->me && st->owner == i && cmd[i] >= KIND_ATTACK * DIR_COUNT) cmd[i] = KIND_MOVE * DIR_COUNT;
+}
 
-    if (P4_ASTAR && mode == 3 && !hold) {
-        int ex[PLAYER_COUNT], ey[PLAYER_COUNT], ne = 0;
-        double asHit = hitCost / P4_W * P4_AS_HIT;
-        for (i = 0; i < PLAYER_COUNT; ++i)
-            if (alive[i]) { ex[ne] = s.players[i].pos.x; ey[ne] = s.players[i].pos.y; ++ne; }
-        for (d = 0; d < 4; ++d) {
-            int nx = me.x + p4dx[d], ny = me.y + p4dy[d];
-            if (!p4_can(&s, nx, ny, 1)) { asCost[d] = 1e9; continue; }
-            if (s.terrain[ny][nx] == 'E') { asCost[d] = 0.0; continue; }
-            asCost[d] = occ[ny][nx] ? 1e9 : p4_astar(&s, nx, ny, 1, dE, occ, ex, ey, ne, asHit, myhp >= 2);
-        }
-        asOn = 1;
+static inline int next_combination(int idx[3], const int count[3], int set_count)
+{
+    int j;
+    for (j = 0; j < set_count; ++j) { if (++idx[j] < count[j]) return 1; idx[j] = 0; }
+    return 0;
+}
+
+static int search_max(SearchCtx* c, const SimState* st, const SimState* root, int depth, int alpha, int beta, int first_cmd, int* vals);
+
+static int min_over_replies(SearchCtx* c, const SimState* st, const SimState* root, int depth, int floor, int beta, int my_cmd)
+{
+    int set[3], options[3][8], count[3], idx[3] = { 0, 0, 0 }, j, worst = SEARCH_MAX_SCORE, b = beta;
+    const int set_count = pick_reply_set(c, st, set);
+    for (j = 0; j < set_count; ++j) count[j] = enemy_options(c, st, set[j], options[j]);
+    for (;;) {
+        int cmd[PLAYER_COUNT], v;
+        SimState next = *st;
+        build_joint_command(c, st, set, set_count, options, idx, my_cmd, cmd);
+        resolve_turn(c, &next, cmd);
+        ++c->nodes;
+        if (c->timed && (c->nodes & TIME_CHECK_MASK) == 0 && elapsed_ms() > SEARCH_TIME_MS) c->stop = 1;
+        if (c->stop) return 0;
+        if (depth <= 1 || next.escaped >= 0 || !next.alive[c->me] || c->nodes > c->cap) v = evaluate(c, &next, root, depth - 1);
+        else v = search_max(c, &next, root, depth - 1, floor, b, -1, NULL);
+        if (c->stop) return 0;
+        if (v < worst) worst = v;
+        if (worst < b) b = worst;
+        if (worst <= floor) break;
+        if (!next_combination(idx, count, set_count)) break;
     }
+    return worst;
+}
 
-    if (P4_DROP && ((P4_DROP_MASK >> seat) & 1) && carrying && dE[me.y][me.x] >= P4_DROP_MIND && (s.turn % P4_DROP_CD) < P4_DROP_WIN) {
-        int nt = 0, ti = -1, farOk = 1;
-        for (i = 0; i < PLAYER_COUNT; ++i) {
-            int ch;
-            if (!alive[i]) continue;
-            ch = p4_cheb(me.x, me.y, s.players[i].pos.x, s.players[i].pos.y);
-            if (ch <= 2) { ++nt; ti = i; } else if (ch <= 5) farOk = 0;
-        }
-        if (nt == 1 && farOk && (s.players[ti].hp == 1 || P4_DROP_ANYHP)) {
-            for (d = 0; d < 4; ++d) {
-                int kx = me.x + p4dx[d], ky = me.y + p4dy[d];
-                if (p4_can(&s, kx, ky, 0) && !occ[ky][kx] && p4_cheb(kx, ky, s.players[ti].pos.x, s.players[ti].pos.y) == 1) dropOK[d] = 1;
-            }
-        }
-    }
-    if (P4_BAIL && carrying && myhp <= 1 && dE[me.y][me.x] >= P4_BAIL_MIND && s.terrain[me.y][me.x] != 'E' && (s.turn % P4_BAIL_CD) < P4_BAIL_WIN) {
-        int nn = 0, bd = -1, bs = -1;
-        for (i = 0; i < PLAYER_COUNT; ++i) {
-            if (i == s.self || !alive[i] || s.players[i].rank != 0 || s.players[i].attack_charge < 1) continue;
-            if (p4_cheb(me.x, me.y, s.players[i].pos.x, s.players[i].pos.y) <= 3) ++nn;
-        }
-        if (nn >= P4_BAIL_N) {   /* 가장 가까운 상대에서 가장 먼 빈 칸에 내려놓는다 */
-            for (d = 0; d < 4; ++d) {
-                int kx = me.x + p4dx[d], ky = me.y + p4dy[d], md = 99;
-                if (!p4_can(&s, kx, ky, 0) || occ[ky][kx] || s.terrain[ky][kx] == 'E') continue;
-                for (i = 0; i < PLAYER_COUNT; ++i) {
-                    int ch;
-                    if (i == s.self || !alive[i] || s.players[i].rank != 0) continue;
-                    ch = p4_cheb(kx, ky, s.players[i].pos.x, s.players[i].pos.y);
-                    if (ch < md) md = ch;
-                }
-                if (md > bs) { bs = md; bd = d; }
-            }
-            if (bd >= 0) { dropOK[bd] = 1; bailOn = 1; }
-        }
-    }
-    if (P4_DROP && ((P4_DROP_MASK >> seat) & 1) && keyFloor && !carrying) {       /* 방금 떨어뜨린 열쇠 옆에 HP 1 상대가 있고 내 부채꼴 안이면 줍는 순간을 친다 */
-        int nb = 0, bi = -1;
-        for (i = 0; i < PLAYER_COUNT; ++i)
-            if (alive[i] && abs(s.players[i].pos.x - s.key.x) + abs(s.players[i].pos.y - s.key.y) == 1) { ++nb; bi = i; }
-        if (nb == 1 && s.players[bi].hp == 1 && p4_cheb(me.x, me.y, s.players[bi].pos.x, s.players[bi].pos.y) == 1) bait = 1;
-    }
-
-    /* ---------- 16개 명령 평가 ---------- */
-    {   /* 보수 모드 준비: 내 주변의 공격 가능한 상대 수 */
-        for (i = 0; i < PLAYER_COUNT; ++i) {
-            if (i == s.self || !alive[i] || s.players[i].rank != 0) continue;
-            if (carrier != i && s.players[i].attack_charge < 1) continue;
-            if (p4_cheb(me.x, me.y, s.players[i].pos.x, s.players[i].pos.y) <= 3) ++cautN;
-        }
-    }
-    for (c = 0; c < COMMAND_COUNT; ++c) {
-        int nx = me.x, ny = me.y, valid = 1, moving = 0;
-        double score = 0.0, gain = 0.0, risk = 0.0;
-        if (c < 4) {
-            nx += p4dx[c]; ny += p4dy[c];
-            moving = 1;
-            valid = p4_can(&s, nx, ny, carrying);
-        } else if (c < 8) {
-            valid = !carrying && myChg >= 1;   /* 충전 0 공격은 취소 + HP 1 피해 */
-        } else if (c < 12) {
-            int px = me.x + p4dx[c - 8], py = me.y + p4dy[c - 8];
-            valid = keyFloor && !carrying && px == s.key.x && py == s.key.y;
-        } else {
-            valid = dropOK[c - 12];   /* 열쇠 버리기: 평소에는 쓰지 않고 P4_DROP 조건을 만족할 때만 */
-        }
-        if (!valid) continue;
-
-        {
-            double dd = dT[ny][nx];
-            if (dd >= P4_INF) dd = 200;
-            if (mode == 1 && claimOn) dd = dT[ny][nx] >= P4_INF ? 200 : dT[ny][nx];
-            else if (mode == 1) {
-                if (seatStx && dE[ny][nx] < P4_INF) dd = abs(dE[ny][nx] - seatStg);   /* 출구 쪽에서 기다린다 */
-                else dd = abs((int)dd - seatStg);
-            }
-            else if (mode == 2 && ncOn) dd = dE[ny][nx] >= P4_INF ? 200 : abs(dE[ny][nx] - P4_NC_R);
-            else if (mode == 0) dd = abs((int)dd - 1);
-            else if (mode == 3 && hold) dd = dE[ny][nx] >= P4_INF ? 200 : abs(dE[ny][nx] - P4_HOLD_R);
-            else if (mode == 3 && asOn && c < 4) dd = asCost[c] < 1e8 ? asCost[c] : 200.0;
-            else if (mode == 3 && useW) dd = s.terrain[ny][nx] == 'E' ? 0.0 : (dW[ny][nx] < 1e8 ? dW[ny][nx] : 200.0);
-            score -= P4_W * wmul * dd;
-        }
-
-        if (mode == 3 && moving && s.terrain[ny][nx] == 'E') {
-            score += 100000.0;                  /* 출구 진입: HP 2면 그 턴 피해는 최대 1이라 생존 */
-            if (myhp >= 2) risk = 0.0; else risk += hitCost * hit[ny][nx];
-        } else {
-            risk += hitCost * hit[ny][nx];
-            if (moving) risk += hitCost * (pd[ny][nx] > 1.0 ? 1.0 : pd[ny][nx]) * 0.9;
-            if (P4_SAFE && myhp >= 2 && !(P4_SAFE_NC && carrying) && !(mode == 3 && s.terrain[ny][nx] == 'E')) {
-                for (i = 0; i < PLAYER_COUNT; ++i)
-                    if (alive[i] && carrier != i && p4_cheb(nx, ny, s.players[i].pos.x, s.players[i].pos.y) <= 2) risk += P4_SAFE_NEAR;
-            }
-        }
-
-        if (P4_CAUT && carrying && moving && s.turn < P4_CAUT_UNTIL && s.terrain[ny][nx] != 'E') {
-            /* (1) HP 1: 주변에 공격 가능한 상대가 둘 이상이면 출구 쪽으로 다가가지 않는다 */
-            if (myhp <= 1 && cautN >= P4_CAUT_N && dE[ny][nx] < dE[me.y][me.x]) risk += P4_CAUT_PEN;
-            /* (2) 외길(열린 이웃이 정확히 둘)로 새로 들어갈 때 가까이에 공격 가능한 상대가 있으면 미룬다 */
-            {
-                int on = 0, mn = 0;
-                for (d = 0; d < 4; ++d) {
-                    if (s.terrain[ny + p4dy[d]][nx + p4dx[d]] != '#') ++on;
-                    if (s.terrain[me.y + p4dy[d]][me.x + p4dx[d]] != '#') ++mn;
-                }
-                if (on == 2 && mn != 2) {
-                    for (i = 0; i < PLAYER_COUNT; ++i) {
-                        if (i == s.self || !alive[i] || s.players[i].rank != 0) continue;
-                        if (s.players[i].attack_charge < 1) continue;
-                        if (p4_cheb(nx, ny, s.players[i].pos.x, s.players[i].pos.y) <= P4_CORR_R) { risk += P4_CORR_PEN; break; }
-                    }
-                }
-            }
-        }
-
-        if (c >= 12) gain += P4_DROP_V;
-        if (c >= 12 && bailOn) gain += P4_BAIL_V;
-        if (c >= 8 && c < 12) {                 /* 열쇠 줍기 */
-            double conf = 0.0;
-            for (i = 0; i < PLAYER_COUNT; ++i) {
-                if (!alive[i]) continue;
-                if (abs(s.players[i].pos.x - s.key.x) + abs(s.players[i].pos.y - s.key.y) == 1)
-                    conf = 1.0 - (1.0 - conf) * ((100 - P4_PICK_Q) / 100.0);
-            }
-            gain += (waitPick ? -50.0 : (bait ? -400.0 : P4_PICK_V * (1.0 - conf))) - hitCost * conf;
-        }
-
-        if (c >= 4 && c < 8) {                  /* 공격 + (제자리이므로) 막기 */
-            for (i = 0; i < PLAYER_COUNT; ++i) {
-                double pin = 0.0, v;
-                if (!alive[i]) continue;
-                for (y = me.y - 1; y <= me.y + 1; ++y)
-                    for (x = me.x - 1; x <= me.x + 1; ++x)
-                        if (p4_in(&s, x, y) && p4_in_fan(me.x, me.y, c - 4, x, y)) pin += pe[i][y][x];
-                v = P4_ATK_VAL;
-                if (s.players[i].hp == 1) v *= 2.5;
-                if (carrier == i) v *= P4_CARRIER_MUL;
-                if (P4_CSURE && carrier == i && pin < P4_CSURE_THR) pin *= P4_CSURE_F;
-                gain += pin * v;
-            }
-            if ((P4_PICKER_ATK > 0 || bait) && keyFloor) {      /* 열쇠를 주우려는 상대는 제자리라 부채꼴에 들어 있으면 확실히 맞는다 */
-                for (i = 0; i < PLAYER_COUNT; ++i) {
-                    int ex, ey;
-                    if (!alive[i]) continue;
-                    ex = s.players[i].pos.x; ey = s.players[i].pos.y;
-                    if (abs(ex - s.key.x) + abs(ey - s.key.y) == 1 && p4_in_fan(me.x, me.y, c - 4, ex, ey))
-                        gain += (P4_PICK_Q / 100.0) * (bait ? P4_DROP_ATK : P4_PICKER_ATK);
-                }
-            }
-            if (carrier >= 0 && carrier != s.self && alive[carrier])
-                gain += pe[carrier][me.y][me.x] * P4_BUMP_VAL;   /* 내 칸으로 들어오려다 취소되는 소유자 */
-        }
-        if (c >= 4 && c < 8) gain -= myChg <= 1 ? P4_CHG_PEN1 : (myChg == 2 ? P4_CHG_PEN2 : 0.0);
-        score += gain - risk;
-        if (score > bestScore) { bestScore = score; best = (Command)c; }
-    }
-    if (P4_MEM && memNew.magic == P4_MEM_MAGIC) {
-        FILE *mf = fopen(memPath, "wb");
-        if (mf) { fwrite(&memNew, sizeof(memNew), 1, mf); fclose(mf); }
+static int search_max(SearchCtx* c, const SimState* st, const SimState* root, int depth, int alpha, int beta, int first_cmd, int* vals)
+{
+    int my[ACTION_COUNT], n_my = my_options(c, st, my), a, best = SEARCH_MIN_SCORE;
+    if (c->stop) return 0;
+    if (first_cmd >= 0) { my[0] = first_cmd; n_my = 1; }
+    for (a = 0; a < n_my; ++a) {
+        const int worst = min_over_replies(c, st, root, depth, alpha > best ? alpha : best, beta, my[a]);
+        if (c->stop) return 0;
+        if (vals) vals[a] = worst;
+        if (worst > best) best = worst;
+        if (best >= beta && !vals) break;
     }
     return best;
+}
+
+static void init_root_state(const Snapshot* s, SimState* root)
+{
+    int i;
+    for (i = 0; i < PLAYER_COUNT; ++i) {
+        root->x[i] = (signed char)s->players[i].pos.x; root->y[i] = (signed char)s->players[i].pos.y;
+        root->hp[i] = (signed char)s->players[i].hp; root->alive[i] = (signed char)is_active(s, i);
+        root->charge[i] = (signed char)g_charge[i];
+    }
+    root->owner = (signed char)s->key_owner; root->key_x = (signed char)s->key.x; root->key_y = (signed char)s->key.y;
+    root->escaped = -1; root->lost_key = 0;
+}
+
+static int root_action_legal(const Snapshot* s, int me, int action)
+{
+    const int nx = s->players[me].pos.x + DX[dir_of(action)], ny = s->players[me].pos.y + DY[dir_of(action)];
+    switch (kind_of(action)) {
+    case KIND_ATTACK: return s->key_owner != me && can_attack(g_charge[me]);
+    case KIND_PICK: return s->key_owner == -1 && nx == s->key.x && ny == s->key.y;
+    default: return not_wall(s, nx, ny);
+    }
+}
+
+static void order_by_previous(int order[ACTION_COUNT], const int prev[ACTION_COUNT])
+{
+    int n, j;
+    for (n = 0; n < ACTION_COUNT; ++n)
+        for (j = n + 1; j < ACTION_COUNT; ++j)
+            if (prev[order[j]] > prev[order[n]]) { const int swap = order[n]; order[n] = order[j]; order[j] = swap; }
+}
+
+static void iterative_deepening(SearchCtx* c, const SimState* root, int out[ACTION_COUNT])
+{
+    int depth, order[ACTION_COUNT], vals[ACTION_COUNT], prev[ACTION_COUNT], last_ms = 0, n, k;
+    for (k = 0; k < ACTION_COUNT; ++k) { order[k] = k; prev[k] = 0; out[k] = SEARCH_MIN_SCORE; }
+    for (depth = MM_MIN_DEPTH; depth <= MAX_SEARCH_DEPTH; ++depth) {
+        const double t_start = elapsed_ms();
+        int vmax = SEARCH_MIN_SCORE;
+        if (depth > MM_MIN_DEPTH && t_start + last_ms * (double)DEPTH_TIME_GROWTH > SEARCH_TIME_MS) break;
+        c->nodes = 0; c->stop = 0; c->timed = depth > MM_MIN_DEPTH; c->cap = depth > MM_MIN_DEPTH ? 2000000000 : MM_NODE_CAP;
+        order_by_previous(order, prev);
+        for (n = 0; n < ACTION_COUNT; ++n) {
+            int v;
+            k = order[n];
+            vals[k] = SEARCH_MIN_SCORE;
+            if (!root_action_legal(c->s, c->me, k)) continue;
+            search_max(c, root, root, depth, vmax > SEARCH_MIN_SCORE / 2 ? vmax - g_slack - 1 : SEARCH_MIN_SCORE, SEARCH_MAX_SCORE, k, &v);
+            if (c->stop) break;
+            vals[k] = v;
+            if (v > vmax) vmax = v;
+        }
+        if (c->stop) break;
+        for (k = 0; k < ACTION_COUNT; ++k) { out[k] = vals[k]; prev[k] = vals[k]; }
+        last_ms = (int)(elapsed_ms() - t_start) + 1;
+    }
+}
+
+static void search_root(const Snapshot* s, int me, int tx, int ty, const int bypass_exit[MAP_MAX][MAP_MAX], int out[ACTION_COUNT])
+{
+    SearchCtx c;
+    SimState root;
+    c.s = s; c.me = me; c.nodes = 0; c.cap = MM_NODE_CAP; c.timed = 0; c.stop = 0;
+    bfs_fill(s, tx, ty, 0, c.dist_goal);
+    memcpy(c.dist_exit, bypass_exit, sizeof(c.dist_exit));
+    init_root_state(s, &root);
+    iterative_deepening(&c, &root, out);
+}
+
+/* ============================== 8. 고착 해결 & 무해 판정 ============================== */
+
+static unsigned scene_hash(const Snapshot* s)
+{
+    unsigned h = FNV_OFFSET;
+    int i;
+    for (i = 0; i < PLAYER_COUNT; ++i) {
+        const int cell = is_active(s, i) ? s->players[i].pos.x * POS_PACK + s->players[i].pos.y : SCENE_ABSENT;
+        h = (h ^ (unsigned)cell) * FNV_PRIME;
+    }
+    h = (h ^ (unsigned)((s->key_owner + 1) * SCENE_OWNER_STRIDE + s->key.x * POS_PACK + s->key.y)) * FNV_PRIME;
+    return h ? h : 1;
+}
+
+static void memo_reset(StallMemo* m, const Snapshot* s, int ranked)
+{
+    int i;
+    m->turn = s->turn; m->last_owner = s->key_owner; m->ranked = ranked;
+    m->no_progress = 0; m->scene_next = m->pos_next = 0;
+    for (i = 0; i < STALL_SCENE_HISTORY; ++i) m->scenes[i] = 0;
+    for (i = 0; i < STALL_POS_HISTORY; ++i) m->positions[i] = -1;
+}
+
+static int memo_usable(const StallMemo* m, const Snapshot* s)
+{
+    return m->turn < s->turn && m->scene_next >= 0 && m->scene_next < STALL_SCENE_HISTORY &&
+        m->pos_next >= 0 && m->pos_next < STALL_POS_HISTORY && m->no_progress >= 0;
+}
+
+static void rebuild_recent_visits(const StallMemo* m)
+{
+    int i;
+    memset(g_recent_visits, 0, sizeof(g_recent_visits));
+    for (i = 0; i < STALL_POS_HISTORY; ++i) {
+        const int packed = m->positions[i];
+        if (packed >= 0 && packed / POS_PACK < MAP_MAX && packed % POS_PACK < MAP_MAX) ++g_recent_visits[packed % POS_PACK][packed / POS_PACK];
+    }
+}
+
+static void stall_update(const Snapshot* s, const char* state_path)
+{
+    StallMemo memo;
+    unsigned scene;
+    int ranked = 0, repeated = 0, i;
+    const Position mine = s->players[s->self].pos;
+    const int near_exit = manhattan(mine.x, mine.y, s->exit.x, s->exit.y) <= EXIT_ANCHOR_RADIUS;
+    g_ab_loaded = 0;
+    if (snprintf(g_memo_path, sizeof(g_memo_path), "%s" MEMO_SUFFIX, state_path) < 0) {
+        g_memo_path[0] = 0;
+        g_stall_level = STALL_NONE; g_slack = MM_SLACK;
+        return;
+    }
+    for (i = 0; i < PLAYER_COUNT; ++i) if (s->players[i].rank) ++ranked;
+    if (!memo_load(g_memo_path, &memo) || !memo_usable(&memo, s)) memo_reset(&memo, s, ranked);
+
+    scene = scene_hash(s);
+    for (i = 0; i < STALL_SCENE_HISTORY; ++i) if (memo.scenes[i] == scene) repeated = 1;
+    if (ranked != memo.ranked || (s->key_owner >= 0 && s->key_owner != memo.last_owner)) memo.no_progress = 0;
+    else {
+        int inc = s->turn - memo.turn + (near_exit ? 0 : repeated);
+        if (near_exit && s->key_owner != s->self) inc = (s->turn % 3 == 0) ? 1 : 0;
+        memo.no_progress += inc;
+        if (memo.no_progress > STALL_COUNT_CAP) memo.no_progress = STALL_COUNT_CAP;
+    }
+    if (s->key_owner >= 0) memo.last_owner = s->key_owner;
+    memo.scenes[memo.scene_next] = scene; memo.scene_next = (memo.scene_next + 1) % STALL_SCENE_HISTORY;
+    memo.positions[memo.pos_next] = mine.x * POS_PACK + mine.y; memo.pos_next = (memo.pos_next + 1) % STALL_POS_HISTORY;
+    rebuild_recent_visits(&memo);
+
+    g_stall_count = memo.no_progress;
+    g_stall_level = memo.no_progress >= STALL_DIRECT_COUNT ? STALL_DIRECT : memo.no_progress >= STALL_BREAK_COUNT ? STALL_BREAK : STALL_NONE;
+    g_slack = (g_stall_level != STALL_NONE) && s->players[s->self].hp == MAX_HP ? STALL_BREAK_SLACK : MM_SLACK;
+    memo.turn = s->turn; memo.ranked = ranked;
+    g_memo = memo;
+}
+
+static void ab_update(const Snapshot* s)
+{
+    int i, j, ok = g_ab_loaded;
+    AbMemo m = g_ab;
+    if (!ok || m.turn >= s->turn) { memset(&m, 0, sizeof(m)); m.turn = -1; for (i = 0; i < PLAYER_COUNT; ++i) m.charge[i] = -1; }
+    for (i = 0; i < PLAYER_COUNT; ++i) {
+        int crowded = 0;
+        if (i == s->self) continue;
+        if (!is_active(s, i)) { m.charge[i] = -1; continue; }
+        if (m.turn == s->turn - 1 && m.charge[i] >= 0 && g_charge[i] < m.charge[i]) ++m.attacks[i];
+        for (j = 0; j < PLAYER_COUNT; ++j)
+            if (j != i && is_active(s, j) && abs(s->players[j].pos.x - s->players[i].pos.x) <= 1 && abs(s->players[j].pos.y - s->players[i].pos.y) <= 1) crowded = 1;
+        if (crowded && can_attack(g_charge[i])) ++m.chances[i];
+        m.charge[i] = g_charge[i];
+        g_harmless[i] = m.attacks[i] == 0 && m.chances[i] >= HL_MIN_CHANCES;
+    }
+    m.turn = s->turn;
+    g_ab = m;
+}
+
+static int stall_direct_move(const Snapshot* s)
+{
+    int dist[MAP_MAX][MAP_MAX], d, tx, ty, best = -1, best_value = 1000000000;
+    const int me = s->self, carrier = s->key_owner == me;
+    const Position p = s->players[me].pos;
+    if (carrier) { tx = s->exit.x; ty = s->exit.y; }
+    else if (s->key_owner < 0) {
+        tx = s->key.x; ty = s->key.y;
+        for (d = 0; d < DIR_COUNT; ++d) if (p.x + DX[d] == tx && p.y + DY[d] == ty) return COMMAND_PICK_UP + d;
+    }
+    else {
+        const Position o = s->players[s->key_owner].pos;
+        tx = o.x; ty = o.y;
+        if (can_attack(g_charge[me]))
+            for (d = 0; d < DIR_COUNT; ++d) if (in_attack_fan(p.x, p.y, d, o.x, o.y)) return COMMAND_ATTACK_UP + d;
+    }
+    bfs_fill(s, tx, ty, 0, dist);
+    for (d = 0; d < DIR_COUNT; ++d) {
+        const int nx = p.x + DX[d], ny = p.y + DY[d];
+        int value;
+        if (!not_wall(s, nx, ny)) continue;
+        if (s->terrain[ny][nx] == 'E') { if (carrier) return d; continue; }
+        if (other_player_at(s, me, nx, ny) || dist[ny][nx] >= UNREACHABLE) continue;
+        value = dist[ny][nx] * STALL_DIRECT_DIST_MULT + g_recent_visits[ny][nx];
+        if (value < best_value) { best_value = value; best = d; }
+    }
+    return best;
+}
+
+/* ============================= 9. 명령 선택 & 출구 고정 어부지리 전략 ============================= */
+
+static int exit_approach_open(const Turn* t, int lone)
+{
+    const Snapshot* s = t->s;
+    int d;
+    for (d = 0; d < DIR_COUNT; ++d) {
+        const int nx = s->exit.x + DX[d], ny = s->exit.y + DY[d];
+        if (!is_floor(s, nx, ny)) continue;
+        if (s->players[lone].pos.x == nx && s->players[lone].pos.y == ny) continue;
+        if (t->danger[ny][nx] == 0) return 1;
+    }
+    return 0;
+}
+
+static int lone_duel(Turn* t)
+{
+    const Snapshot* s = t->s;
+    int lone = -1, i, d, best_dist = -1, best_dir = -1;
+    Position enemy;
+    if (t->alive_enemies != 1 || t->hp != MAX_HP) return -1;
+    for (i = 0; i < PLAYER_COUNT; ++i) if (i != t->me && s->players[i].hp > 0) lone = i;
+    if (lone < 0 || s->players[lone].hp != 1) return -1;
+    enemy = s->players[lone].pos;
+    if (!t->carrier || manhattan(enemy.x, enemy.y, s->exit.x, s->exit.y) > DUEL_EXIT_RANGE) return -1;
+    if (exit_approach_open(t, lone)) return -1;
+    for (d = 0; d < DIR_COUNT; ++d) {
+        const int nx = t->pos.x + DX[d], ny = t->pos.y + DY[d];
+        int dist;
+        if (!is_floor(s, nx, ny) || (enemy.x == nx && enemy.y == ny)) continue;
+        dist = manhattan(enemy.x, enemy.y, nx, ny);
+        if (dist > best_dist) { best_dist = dist; best_dir = d; }
+    }
+    return best_dir >= 0 ? COMMAND_DROP_UP + best_dir : -1;
+}
+
+static void build_distance_maps(Turn* t)
+{
+    const Snapshot* s = t->s;
+    Position anchor;
+    if (t->carrier) anchor = s->exit;
+    else if (s->key_owner < 0) anchor = s->key;
+    else anchor = s->players[s->key_owner].pos;
+    bfs_fill(s, anchor.x, anchor.y, t->carrier, t->dist_key);
+    bfs_fill(s, t->pos.x, t->pos.y, t->carrier, t->dist_me);
+    bfs_fill(s, s->exit.x, s->exit.y, t->carrier, t->dist_exit);
+}
+
+static void evaluate_escape_and_defense(Turn* t)
+{
+    const Snapshot* s = t->s;
+    t->escape_possible = 1;
+    t->defend_key = 0;
+
+    if (g_stall_level != STALL_NONE) return;
+
+    if (t->carrier) {
+        t->escape_possible = (safe_path_from(s, t->me, t->pos.x, t->pos.y, 0, t->reach) >= 0);
+    }
+    else if (s->key_owner < 0) {
+        const int dist_to_key = t->dist_key[t->pos.y][t->pos.x];
+        if (dist_to_key <= 3) {
+            const int can_escape = (safe_path_from(s, t->me, t->pos.x, t->pos.y, 0, t->reach) >= 0);
+            t->escape_possible = can_escape;
+            if (!can_escape && t->alive_enemies > 0) {
+                t->defend_key = 1;
+            }
+        }
+    }
+}
+
+static double eval_vulture_cell(const Turn* t, int x, int y)
+{
+    const Snapshot* s = t->s;
+    int d, i;
+    double score = 0.0;
+    const int de = t->dist_exit[y][x];
+    const int byp = t->bypass_exit[y][x];
+    const int dm = t->dist_me[y][x];
+
+    if (s->terrain[y][x] != ' ' || dm >= UNREACHABLE || de >= UNREACHABLE || de < 1 || de > EXIT_ANCHOR_RADIUS) return -1e9;
+    if ((x != t->pos.x || y != t->pos.y) && other_player_at(s, t->me, x, y)) return -1e9;
+
+    score += 45.0 - 5.5 * abs(de - 2) - 1.2 * (byp - de);
+
+    if (t->choke[y][x] > 0 && t->open_deg[y][x] <= 2) {
+        score -= 22.0;
+    }
+
+    {
+        int best_cover = 0;
+        for (d = 0; d < DIR_COUNT; ++d) {
+            int cover = 0, k;
+            for (k = -1; k <= 1; ++k) {
+                const int ax = x + DX[d] + (d < 2 ? k : 0), ay = y + DY[d] + (d < 2 ? 0 : k);
+                if (!not_wall(s, ax, ay)) continue;
+                if (ax == s->exit.x && ay == s->exit.y) cover += 5;
+                else if (t->dist_exit[ay][ax] == 1) cover += 7;
+                if (t->choke[ay][ax] > 0) cover += 6;
+            }
+            if (cover > best_cover) best_cover = cover;
+        }
+        score += (double)best_cover * 2.0;
+    }
+
+    if (t->open_deg[y][x] >= 3) score += 7.0;
+
+    score -= (double)t->danger[y][x] * 30.0;
+    for (i = 0; i < PLAYER_COUNT; ++i) {
+        if (i == t->me || !is_active(s, i)) continue;
+        int cd = chebyshev(x, y, s->players[i].pos.x, s->players[i].pos.y);
+        if (cd <= 2) score -= (3 - cd) * 14.0;
+    }
+
+    score -= (double)dm * 1.6;
+    return score;
+}
+
+static int find_vulture_spot(const Turn* t, int* gx, int* gy)
+{
+    const Snapshot* s = t->s;
+    int x, y;
+    double best = -1e9;
+    double cur_score = eval_vulture_cell(t, t->pos.x, t->pos.y);
+
+    *gx = -1; *gy = -1;
+    for (y = 0; y < s->size; ++y) {
+        for (x = 0; x < s->size; ++x) {
+            double v = eval_vulture_cell(t, x, y);
+            if (v > best) {
+                best = v;
+                *gx = x;
+                *gy = y;
+            }
+        }
+    }
+
+    if (cur_score > -1e8 && best > -1e8 && cur_score >= best * 0.85) {
+        *gx = t->pos.x;
+        *gy = t->pos.y;
+    }
+    return (*gx >= 0 && best > -1e8);
+}
+
+static int find_key_defense_spot(const Turn* t, int* dx_out, int* dy_out)
+{
+    const Snapshot* s = t->s;
+    int d, j, best_score = -1000000, found = 0;
+    for (d = 0; d < DIR_COUNT; ++d) {
+        const int cx = s->key.x + DX[d], cy = s->key.y + DY[d];
+        int score = 0;
+        if (!is_floor(s, cx, cy)) continue;
+        if ((cx != t->pos.x || cy != t->pos.y) && other_player_at(s, t->me, cx, cy)) continue;
+        if (t->dist_me[cy][cx] >= UNREACHABLE) continue;
+
+        score -= t->danger[cy][cx] * 40;
+        score -= t->dist_me[cy][cx] * 5;
+        for (j = 0; j < PLAYER_COUNT; ++j) {
+            if (j == t->me || !is_active(s, j)) continue;
+            int ed_key = manhattan(s->players[j].pos.x, s->players[j].pos.y, s->key.x, s->key.y);
+            int ed_cell = manhattan(s->players[j].pos.x, s->players[j].pos.y, cx, cy);
+            if (ed_cell < ed_key) score += 15;
+        }
+        if (score > best_score) {
+            best_score = score;
+            *dx_out = cx;
+            *dy_out = cy;
+            found = 1;
+        }
+    }
+    return found;
+}
+
+static int find_flank_cell(const Turn* t, int* tx, int* ty)
+{
+    const Snapshot* s = t->s;
+    int d, q, ax = -1, ay = -1, a_dist = UNREACHABLE, best = UNREACHABLE, found = 0;
+    int cand_x[4], cand_y[4], ux, uy;
+    for (d = 0; d < DIR_COUNT; ++d) {
+        const int nx = s->exit.x + DX[d], ny = s->exit.y + DY[d];
+        int score_a;
+        if (!is_floor(s, nx, ny)) continue;
+        score_a = t->dist_key[ny][nx] + (t->bypass_exit[ny][nx] - 1);
+        if (score_a < a_dist) { a_dist = score_a; ax = nx; ay = ny; }
+    }
+    if (ax < 0 || a_dist >= UNREACHABLE) return 0;
+    ux = s->exit.x - ax; uy = s->exit.y - ay;
+    cand_x[0] = ax + uy; cand_y[0] = ay + ux; cand_x[1] = ax - uy; cand_y[1] = ay - ux;
+    cand_x[2] = s->exit.x + uy; cand_y[2] = s->exit.y + ux; cand_x[3] = s->exit.x - uy; cand_y[3] = s->exit.y - ux;
+    for (q = 0; q < 4; ++q) {
+        const int cx = cand_x[q], cy = cand_y[q];
+        if (!is_floor(s, cx, cy)) continue;
+        if (t->dist_exit[cy][cx] > EXIT_ANCHOR_RADIUS) continue;
+        if (t->dist_me[cy][cx] > t->dist_key[ay][ax] - 1 || t->dist_me[cy][cx] >= best) continue;
+        if (other_player_at(s, t->me, cx, cy) || t->danger[cy][cx] > 0) continue;
+        best = t->dist_me[cy][cx]; *tx = cx; *ty = cy; found = 1;
+    }
+    return found;
+}
+
+static void choose_target(Turn* t)
+{
+    const Snapshot* s = t->s;
+    int gx = -1, gy = -1, has_guard = 0, i;
+    t->vulture_mode = 0;
+
+    if (!t->carrier) has_guard = find_vulture_spot(t, &gx, &gy);
+
+    if (t->carrier) {
+        t->tx = s->exit.x;
+        t->ty = s->exit.y;
+        return;
+    }
+
+    if (s->key_owner < 0) {
+        if (t->defend_key) {
+            int dx_def = s->key.x, dy_def = s->key.y;
+            if (find_key_defense_spot(t, &dx_def, &dy_def)) {
+                t->tx = dx_def; t->ty = dy_def;
+            }
+            else {
+                t->tx = s->key.x; t->ty = s->key.y;
+            }
+            return;
+        }
+
+        const int my_dist = t->dist_key[t->pos.y][t->pos.x];
+        const int key_to_exit = t->dist_exit[s->key.y][s->key.x];
+        int enemy_min = 1000000;
+        for (i = 0; i < PLAYER_COUNT; ++i) {
+            if (i != t->me && s->players[i].hp > 0) {
+                int ed = t->dist_key[s->players[i].pos.y][s->players[i].pos.x];
+                if (ed < enemy_min) enemy_min = ed;
+            }
+        }
+
+        int free_grab = (my_dist <= 2 && my_dist < enemy_min) ||
+            (key_to_exit <= KEY_OPPORTUNITY_DIST && my_dist <= enemy_min);
+
+        if (free_grab) {
+            t->tx = s->key.x;
+            t->ty = s->key.y;
+        }
+        else if (has_guard) {
+            t->vulture_mode = 1;
+            t->tx = gx;
+            t->ty = gy;
+        }
+        else {
+            t->tx = s->exit.x;
+            t->ty = s->exit.y;
+        }
+    }
+    else {
+        t->vulture_mode = 1;
+        if (find_flank_cell(t, &t->tx, &t->ty)) return;
+        if (has_guard) {
+            t->tx = gx;
+            t->ty = gy;
+        }
+        else {
+            t->tx = s->exit.x;
+            t->ty = s->exit.y;
+        }
+    }
+}
+
+static int exit_entry_move(const Turn* t)
+{
+    const Snapshot* s = t->s;
+    int d;
+    if (!t->carrier) return -1;
+    for (d = 0; d < DIR_COUNT; ++d) {
+        const int nx = t->pos.x + DX[d], ny = t->pos.y + DY[d];
+        if (walkable(s, nx, ny, 1) && s->terrain[ny][nx] == 'E' && !other_player_at(s, t->me, nx, ny)) return d;
+    }
+    return -1;
+}
+
+static void fill_astar_costs(Turn* t)
+{
+    const Snapshot* s = t->s;
+    int x, y, d;
+    for (y = 0; y < MAP_MAX; ++y) for (x = 0; x < MAP_MAX; ++x) t->cost[y][x] = UNREACHABLE;
+    t->cost[t->pos.y][t->pos.x] = astar_cost(t, t->pos.x, t->pos.y, 0, t->tx, t->ty, t->carrier, t->reach);
+    for (d = 0; d < DIR_COUNT; ++d) {
+        const int nx = t->pos.x + DX[d], ny = t->pos.y + DY[d];
+        if (!walkable(s, nx, ny, t->carrier)) continue;
+        t->cost[ny][nx] = astar_cost(t, nx, ny, 1, t->tx, t->ty, t->carrier, t->reach);
+    }
+}
+
+static int score_move(const Turn* t, int nx, int ny)
+{
+    const Snapshot* s = t->s;
+    int j, crowd = 0, score = 0;
+    if (!walkable(s, nx, ny, t->carrier)) return NO_SCORE;
+    for (j = 0; j < PLAYER_COUNT; ++j) {
+        if (j == t->me || s->players[j].hp <= 0) continue;
+        if (s->players[j].pos.x == nx && s->players[j].pos.y == ny) return NO_SCORE;
+        if (manhattan(s->players[j].pos.x, s->players[j].pos.y, nx, ny) == 1) ++crowd;
+    }
+    score -= crowd * (t->hp == 1 ? CROWD_PENALTY_HP1 : CROWD_PENALTY_HP2);
+    score += move_charge_gain(g_charge[t->me]);
+
+    if (g_stall_level != STALL_NONE) score -= g_recent_visits[ny][nx] * STALL_REVISIT_PENALTY;
+    else score -= g_recent_visits[ny][nx] * NORMAL_REVISIT_PENALTY;
+
+    if (!t->carrier && t->vulture_mode && g_stall_level == STALL_NONE) {
+        const int de = t->dist_exit[ny][nx];
+        if (de > EXIT_ANCHOR_RADIUS && de < UNREACHABLE) {
+            score -= (de - EXIT_ANCHOR_RADIUS) * EXIT_DRIFT_PENALTY;
+        }
+    }
+
+    if (t->defend_key && s->key_owner < 0) {
+        const int d_key = manhattan(nx, ny, s->key.x, s->key.y);
+        if (d_key > 2) score -= (d_key - 2) * 120;
+    }
+
+    if (t->cost[ny][nx] < UNREACHABLE)
+        score += (t->cost[t->pos.y][t->pos.x] - t->cost[ny][nx]) * MOVE_STEP_SCORE;
+    return score;
+}
+
+static int score_pick(const Turn* t, int dir)
+{
+    const Snapshot* s = t->s;
+    int j, contest = 0;
+    if (t->finish || t->defend_key) return NO_SCORE;
+    if (s->key_owner != -1 || t->pos.x + DX[dir] != s->key.x || t->pos.y + DY[dir] != s->key.y) return NO_SCORE;
+    for (j = 0; j < PLAYER_COUNT; ++j) {
+        int dist;
+        if (j == t->me || s->players[j].hp <= 0) continue;
+        dist = manhattan(s->players[j].pos.x, s->players[j].pos.y, s->key.x, s->key.y);
+        if (dist == 1) ++contest;
+    }
+    return (contest ? PICK_CONTESTED_SCORE : PICK_SCORE) + move_charge_gain(g_charge[t->me]);
+}
+
+static int score_attack(const Turn* t, int dir, int* hits_owner)
+{
+    const Snapshot* s = t->s;
+    int j, d, m, raw_score = 0;
+    const int fx = t->pos.x + DX[dir], fy = t->pos.y + DY[dir];
+    int any_target_in_fan = 0;
+
+    /* 공격 정면 바로 앞이 벽이면 유효 타격 범위가 극도로 제한되므로 제외 */
+    if (!not_wall(s, fx, fy)) return NO_SCORE;
+
+    for (j = 0; j < PLAYER_COUNT; ++j) {
+        const Position e = s->players[j].pos;
+        int px[5], py[5], n = 0, covered = 0, weight_sum = 0, value;
+        if (j == t->me || s->players[j].hp <= 0) continue;
+
+        /* 1. 일정 거리(체비쇼프 2칸) 밖의 적은 공격 대상에서 제외 */
+        if (abs(e.x - t->pos.x) > ATTACK_CONSIDER_RANGE || abs(e.y - t->pos.y) > ATTACK_CONSIDER_RANGE) continue;
+
+        /* 2. 상대가 제자리에 서 있거나 상하좌우로 1칸 이동했을 때의 후보 좌표 수집 */
+        px[n] = e.x; py[n++] = e.y;
+        for (d = 0; d < DIR_COUNT; ++d) {
+            const int ex = e.x + DX[d], ey = e.y + DY[d];
+            if (!walkable(s, ex, ey, s->key_owner == j) || (ex == t->pos.x && ey == t->pos.y)) continue;
+            px[n] = ex; py[n++] = ey;
+        }
+
+        /* 3. 해당 공격 방향(dir)의 부채꼴 3칸 안에 상대가 들어올 확률(가중치 비율) 계산 */
+        for (m = 0; m < n; ++m) {
+            int w = 1;
+            /* 현재 위치에 그대로 있을 확률(제자리 공격/집기/버리기/대기)에 더 높은 가중치 부여 */
+            if (m == 0) w = 2;
+            /* 열쇠 소유자가 출구로 진입하려는 칸이면 최우선 가중치 */
+            if (j == s->key_owner && px[m] == s->exit.x && py[m] == s->exit.y) w = OWNER_EXIT_WEIGHT;
+
+            weight_sum += w;
+            if (in_attack_fan(t->pos.x, t->pos.y, dir, px[m], py[m])) {
+                covered += w;
+                any_target_in_fan = 1;
+            }
+        }
+
+        if (covered == 0) continue;
+
+        value = s->players[j].hp == 1 ? HIT_VALUE_HP1 : HIT_VALUE_HP2;
+        if (j == s->key_owner) {
+            value *= KEY_OWNER_HIT_MULT;
+            *hits_owner = 1;
+        }
+        if (t->defend_key && manhattan(e.x, e.y, s->key.x, s->key.y) <= 3) {
+            value = value * 3 / 2;
+        }
+        raw_score += value * covered / weight_sum;
+    }
+
+    /* 사거리 내에 적이 없거나, 해당 방향으로 공격해도 맞출 가능성이 낮으면 공격하지 않음 */
+    if (!any_target_in_fan || raw_score < MIN_ATTACK_RAW_SCORE) return NO_SCORE;
+
+    return raw_score - attack_charge_cost(g_charge[t->me]);
+}
+
+static int risk_penalty(const Turn* t, int x, int y)
+{
+    const int risk = t->danger[y][x];
+    int penalty;
+    if (!risk) return 0;
+    penalty = (t->hp == 1 ? RISK_PENALTY_HP1 : RISK_PENALTY_HP2) * (t->carrier ? CARRY_RISK_FACTOR : 1) + RISK_PENALTY_STEP * (risk - 1);
+    if (g_stall_level != STALL_NONE && t->hp == MAX_HP) penalty /= 4;
+    return penalty;
+}
+
+static int score_actions(const Turn* t, int scores[ACTION_COUNT])
+{
+    int k, best = COMMAND_ATTACK_UP, best_score = NO_SCORE;
+    for (k = 0; k < ACTION_COUNT; ++k) {
+        const int dir = dir_of(k);
+        int x = t->pos.x, y = t->pos.y, score, hits_owner = 0;
+        scores[k] = NO_SCORE;
+        switch (kind_of(k)) {
+        case KIND_MOVE:
+            x += DX[dir]; y += DY[dir];
+            score = score_move(t, x, y);
+            break;
+        case KIND_PICK:
+            score = score_pick(t, dir);
+            break;
+        default:
+            score = t->carrier || !can_attack(g_charge[t->me]) ? NO_SCORE : score_attack(t, dir, &hits_owner);
+            break;
+        }
+        if (score == NO_SCORE) continue;
+        if (!hits_owner) score -= risk_penalty(t, x, y);
+        scores[k] = score;
+        if (score > best_score) { best_score = score; best = k; }
+    }
+    return best;
+}
+
+static int minimax_filter(const Turn* t, const int scores[ACTION_COUNT], int best)
+{
+    int values[ACTION_COUNT], k, vmax = SEARCH_MIN_SCORE, filtered = -1, filtered_score = NO_SCORE;
+    search_root(t->s, t->me, t->tx, t->ty, t->bypass_exit, values);
+    for (k = 0; k < ACTION_COUNT; ++k) if (scores[k] > NO_SCORE && values[k] > vmax) vmax = values[k];
+    for (k = 0; k < ACTION_COUNT; ++k)
+        if (scores[k] > NO_SCORE && values[k] >= vmax - g_slack && scores[k] > filtered_score) { filtered_score = scores[k]; filtered = k; }
+    return filtered >= 0 ? filtered : best;
+}
+
+static int avoid_blocked_attack(const Turn* t, int best)
+{
+    int d;
+    if (kind_of(best) != KIND_ATTACK || !(t->carrier || !can_attack(g_charge[t->me]))) return best;
+    for (d = 0; d < DIR_COUNT; ++d) {
+        const int nx = t->pos.x + DX[d], ny = t->pos.y + DY[d];
+        if (is_floor(t->s, nx, ny) && !other_player_at(t->s, t->me, nx, ny)) return d;
+    }
+    return best;
+}
+
+static void init_turn(Turn* t, const Snapshot* s)
+{
+    int i;
+    t->s = s;
+    t->me = s->self;
+    t->hp = s->players[t->me].hp;
+    t->pos = s->players[t->me].pos;
+    t->carrier = s->key_owner == t->me;
+    t->alive_enemies = 0;
+    for (i = 0; i < PLAYER_COUNT; ++i) if (i != t->me && s->players[i].hp > 0) ++t->alive_enemies;
+    t->finish = 0;
+    t->escape_possible = 1; t->defend_key = 0; t->vulture_mode = 0;
+    t->tx = t->pos.x; t->ty = t->pos.y;
+    t->openness = 0.5;
+}
+
+static Command choose_command(const Snapshot* s)
+{
+    Turn t;
+    int scores[ACTION_COUNT], command;
+    init_turn(&t, s);
+
+    if (g_stall_level == STALL_DIRECT && (command = stall_direct_move(s)) >= 0) return (Command)command;
+
+    build_danger_map(&t);
+    if ((command = lone_duel(&t)) >= 0) return (Command)command;
+
+    build_distance_maps(&t);
+    analyze_map_topology(&t);
+    build_bypass_exit_map(&t);
+    enemy_reach(s, t.me, t.reach);
+    evaluate_escape_and_defense(&t);
+
+    /* 1. 출구 바로 앞이면 무조건 탈출 */
+    if ((command = exit_entry_move(&t)) >= 0) return (Command)command;
+
+    /* 2. 열쇠를 들고 있을 때 살아서 탈출 가능하면 안전 경로로 이동 */
+    if (t.carrier && t.escape_possible) {
+        if ((command = safe_path_first_step(s, t.me, t.reach)) >= 0) return (Command)command;
+    }
+
+    /* 3. 열쇠를 들고 있는데 살아서 탈출할 경로가 없다면, 안전한 칸에 열쇠를 버리고 수비 모드로 전환 */
+    if (t.carrier && !t.escape_possible) {
+        if ((command = tactical_key_drop(&t)) >= 0) return (Command)command;
+    }
+
+    choose_target(&t);
+    fill_astar_costs(&t);
+    command = score_actions(&t, scores);
+    command = minimax_filter(&t, scores, command);
+    return (Command)avoid_blocked_attack(&t, command);
+}
+
+/* ================================ 10. 진입점 ================================ */
+
+Command player4_choose_command(const char* state_path)
+{
+    Snapshot snapshot;
+    FILE* file;
+    int read_ok, i;
+    Command command;
+    timer_start();
+    file = safe_fopen(state_path, "r");
+    if (!file) return COMMAND_ATTACK_UP;
+    read_ok = snapshot_read(file, &snapshot);
+    fclose(file);
+    if (!read_ok) return COMMAND_ATTACK_UP;
+    for (i = 0; i < PLAYER_COUNT; ++i) g_charge[i] = snapshot.players[i].attack_charge;
+    stall_update(&snapshot, state_path);
+    if (g_memo_path[0]) ab_update(&snapshot);
+    command = choose_command(&snapshot);
+    if (g_memo_path[0]) memo_save(g_memo_path, &g_memo);
+    return command;
 }

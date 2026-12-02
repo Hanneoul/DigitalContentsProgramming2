@@ -158,7 +158,55 @@ static const int CHARGE_VALUE[CHARGE_MAX + 1] = {0, 90, 150, 180};
 #ifndef HARMLESS
 #define HARMLESS 1             /* (제출본 켬) 공격 기회가 많았는데 한 번도 안 친 적은 위험 판단에서 뺀다(충전이 한 번 줄면 해제) */
 #endif
-#define CA_BLOCKED_TURNS 15    /* 사람을 벽으로 본 출구 길이 이만큼 연속 없을 때 */
+/* 장면 루프(02_sim/scene_tests) 스위치. 제출본(12/1) = A·B·D·F·H 켬, C·E·G 끔(실제 상대 30짝 비교: 고착 20.0→18.9%, 무탈출 무승부 12.2→7.8%,
+   열쇠 든 채 죽음 139→96). SL_ALL=0 이면 이전 제출본(1bf5f07)과 같은 수 */
+#ifndef SL_ALL
+#define SL_ALL 1
+#endif
+#ifndef SL_AMBUSH
+#define SL_AMBUSH SL_ALL       /* A 외길 매복: 남이 든 열쇠가 지나야 하는 출구 옆 1칸 길목을 먼저 차지한다 */
+#endif
+#ifndef SL_GUARD_CLEAR
+#define SL_GUARD_CLEAR SL_ALL  /* B 출구 지킴이 치우기: 출구를 칠 수 있는 칸에 오래 선 적은 충전이 우리보다 낮을 때만 쫓아 친다 */
+#endif
+#ifndef SL_LATE_CLEAR
+#define SL_LATE_CLEAR SL_ALL   /* H: 700턴 넘도록 아무도 못 나갔으면 지킴이 충전이 우리와 같아도 붙는다(SL_GUARD_CLEAR 필요) */
+#endif
+#define LATE_CLEAR_TURN 700
+#define GUARD_LONG_TURNS 20   /* 이 턴 수 이상 출구 옆(체비쇼프 1)에 연속으로 서 있으면 지킴이 */
+#define GD_TAG " GD"           /* 지킴이 기록: 메모 줄 꼬리 ' GD turn s0..s5'(연속으로 선 턴 수) */
+#ifndef SL_KEY_HOLD
+#define SL_KEY_HOLD 0          /* (제출본 끔: 고착 늘림) C 열쇠 줍기 보류: 막다른 열쇠 칸에서 나가는 길에 무장 적이 2명 이상이면 줍지 않고 길 밖에서 기다린다 */
+#endif
+#ifndef SL_EXIT_WAIT
+#define SL_EXIT_WAIT SL_ALL    /* D HP1 출구 진입: 출구 칸을 칠 수 있는 무장 적이 있으면 들어가지 않는다(충전 0이 되거나 비킬 때까지) */
+#endif
+#ifndef SL_SAT2
+#define SL_SAT2 0              /* E 미니맥스 포화: 모든 수가 사망이면 '도착 칸을 칠 수 있거나 부딪힐 수 있는 적 수'가 적은 수, 같으면 점수표.
+                                  SL_ALL 로 켜지 않음: 실제 상대 9짝에서 열쇠 든 채 죽음 11(끔)→23(켬), E만 끄면 12(results_sceneloop.md 아이템 72) */
+#endif
+#ifndef SL_NO_DIRECT_HP1
+#define SL_NO_DIRECT_HP1 SL_ALL /* F 고착 직행: HP 1이면 직행(위험 무시) 대신 깨기 단계에 머문다 */
+#endif
+#ifndef SL_CARRY_ROUTE
+#define SL_CARRY_ROUTE 0       /* (제출본 끔: 고착 늘림) G 운반 경로: 열쇠를 든 동안 출구에 바로 붙은 긴 1칸 외길(양쪽 벽)은 피한다(두 길목에서 모두 맞는 끝 칸) */
+#endif
+#ifndef SL_LOG
+#define SL_LOG 0               /* 측정용: 턴마다 <상태 파일>.sl 에 "T 턴 ms 시간 f 발동비트"(A=1 B=2 C=4 D=8 E=16 F=32 G=64 H=128). 기본 끔 */
+#endif
+#if SL_LOG
+static unsigned g_slf;
+#define SLF(b) (g_slf |= (b))
+#else
+#define SLF(b) ((void)0)
+#endif
+#define CARRY_CORRIDOR_MIN 3   /* 이 길이 이상인 외길만 */
+#define CARRY_CORRIDOR_COST 1  /* A* 칸 비용 가산(12칸 외길 = +12, owner_1130b 에서 다른 길과 차이 최대 10) */
+#define HOLD_PATH_STEPS 6  /* 열쇠에서 출구 쪽으로 이 칸 수까지를 '나가는 길'로 본다 */
+#define HOLD_MIN_ENEMIES 2
+#define AMBUSH_MIN_CHARGE 2    /* HP 2 소유자를 두 번 칠 충전 */
+#define AMBUSH_GUARD_RANGE 2   /* 길목 체비쇼프 2 안에 무장한 다른 적이 있으면 안 한다 */
+#define CA_BLOCKED_TURNS 15   /* 사람을 벽으로 본 출구 길이 이만큼 연속 없을 때 */
 #define CA_MIN_DIST 3          /* B 와 체비쇼프 거리가 이 이상일 때 시작 */
 #define CA_STAND_DIST 2        /* B 와 이 체비쇼프 거리 칸에 선다(무장해도 못 친다) */
 #define CA_MAX_TURNS 20        /* 다가가기·기다리기 최대 턴 */
@@ -206,6 +254,9 @@ typedef struct { int turn, streak, approach, charge[PLAYER_COUNT], chances[PLAYE
 static AbMemo g_ab;
 static int g_ab_loaded;            /* 꼬리를 읽었으면 1(없거나 깨졌으면 0 = 새로 시작) */
 #endif
+#if SL_GUARD_CLEAR
+static int g_gd_turn = -1, g_gd[PLAYER_COUNT]; /* 지난 턴 기록(memo_load 가 채운다), 이번 턴 연속 턴 수 */
+#endif
 
 /* 미니맥스용 축약 상태. charge: 충전(나는 확실한 값, 적은 위협을 놓치지 않는 값 — 실제 코어는 둘이 같다) */
 typedef struct {
@@ -241,6 +292,8 @@ typedef struct {
     int clean;                       /* 청소 페르소나 */
     int chase_target;                /* 청소 중 쫓는 적(-1 없음) */
     int finish;                      /* 1대1 결판: 쓰러뜨리기 전에는 열쇠를 줍지 않는다 */
+    int guard_clear;                 /* SL_GUARD_CLEAR: 청소 대상이 출구 지킴이 */
+    int hold;                        /* SL_KEY_HOLD: 열쇠 줍기 보류 중 */
     int tx, ty;                      /* 이번 턴 목표 칸 */
 } Turn;
 
@@ -342,6 +395,14 @@ static int memo_load(const char *path, StallMemo *m)
 #if CARRIER_APPROACH || HARMLESS
     g_ab_loaded = ab_parse(cursor, &g_ab);
 #endif
+#if SL_GUARD_CLEAR
+    if ((cursor = strstr(cursor, GD_TAG)) != NULL) {
+        cursor += sizeof(GD_TAG) - 1;
+        g_gd_turn = (int)strtol(cursor, &end, 10);
+        for (i = 0; i < PLAYER_COUNT && end != cursor; ++i) g_gd[i] = (int)strtol(cursor = end, &end, 10);
+        if (end == cursor) g_gd_turn = -1;
+    }
+#endif
     m->turn = (int)v[0]; m->last_owner = (int)v[1]; m->ranked = (int)v[2];
     m->no_progress = (int)v[3]; m->scene_next = (int)v[4]; m->pos_next = (int)v[5];
     for (i = 0; i < STALL_SCENE_HISTORY; ++i) m->scenes[i] = (unsigned)v[MEMO_HEADER_FIELDS + i];
@@ -362,11 +423,46 @@ static void memo_save(const char *path, const StallMemo *m)
     fprintf(file, AB_TAG " %d %d %d", g_ab.turn, g_ab.streak, g_ab.approach);
     for (i = 0; i < PLAYER_COUNT; ++i) fprintf(file, " %d %d %d", g_ab.charge[i], g_ab.chances[i], g_ab.attacks[i]);
 #endif
+#if SL_GUARD_CLEAR
+    fprintf(file, GD_TAG " %d", m->turn);
+    for (i = 0; i < PLAYER_COUNT; ++i) fprintf(file, " %d", g_gd[i]);
+#endif
     fputc('\n', file);
     fclose(file);
 }
 
 /* ============================== 4. 맵·경로 ============================== */
+
+#if SL_CARRY_ROUTE
+static unsigned char g_exit_corridor[MAP_MAX][MAP_MAX]; /* 출구에 붙은 긴 1칸 외길 칸(진입점이 채운다) */
+
+/* 바닥 칸이 1칸 외길인가: 지날 수 있는 이웃이 마주 보는 2개뿐. 그 두 방향을 a, b 에 */
+static int corridor_cell(const Snapshot *s, int x, int y, int *a, int *b)
+{
+    int d, n = 0, dirs[DIR_COUNT];
+    if (!is_floor(s, x, y)) return 0;
+    for (d = 0; d < DIR_COUNT; ++d) if (walkable(s, x + DX[d], y + DY[d], 1)) dirs[n++] = d;
+    if (n != 2 || dirs[0] / 2 != dirs[1] / 2) return 0; /* 위아래(0,1) 또는 좌우(2,3) */
+    *a = dirs[0]; *b = dirs[1];
+    return 1;
+}
+
+static void mark_exit_corridors(const Snapshot *s)
+{
+    int d, k, len, x, y, a, b, from, cx[MAP_MAX * MAP_MAX], cy[MAP_MAX * MAP_MAX];
+    memset(g_exit_corridor, 0, sizeof(g_exit_corridor));
+    for (d = 0; d < DIR_COUNT; ++d) {
+        x = s->exit.x + DX[d]; y = s->exit.y + DY[d];
+        from = d ^ 1; /* 출구 쪽 방향 */
+        for (len = 0; len < MAP_MAX * MAP_MAX && corridor_cell(s, x, y, &a, &b); ++len) {
+            const int next = a == from ? b : a;
+            cx[len] = x; cy[len] = y;
+            x += DX[next]; y += DY[next]; from = next ^ 1;
+        }
+        if (len >= CARRY_CORRIDOR_MIN) for (k = 0; k < len; ++k) g_exit_corridor[cy[k]][cx[k]] = 1;
+    }
+}
+#endif
 
 /* 너비 우선 거리표. 벽은 못 지나고, 잠긴 출구는 exit_open 일 때만 지난다 */
 static void bfs_fill(const Snapshot *s, int sx, int sy, int exit_open, int dist[MAP_MAX][MAP_MAX])
@@ -408,6 +504,9 @@ static int astar_cost(const Snapshot *s, int sx, int sy, int first_turn, int gx,
             const int nx = bx + DX[d], ny = by + DY[d], k = step[by][bx] + 1;
             int c = 1;
             if (!walkable(s, nx, ny, carrier) || closed[ny][nx]) continue;
+#if SL_CARRY_ROUTE
+            if (carrier && g_exit_corridor[ny][nx]) { c += CARRY_CORRIDOR_COST; SLF(64); }
+#endif
             if (k == 1) c += ASTAR_DANGER_NOW * danger[ny][nx];
             else if (k <= ASTAR_LOOKAHEAD) {
                 int threats = 0;
@@ -488,9 +587,12 @@ static int safe_path_first_step(const Snapshot *s, int me, const int reach[PLAYE
                 const int nx = x + DX[d], ny = y + DY[d];
                 int hits = h;
                 if (!not_wall(s, nx, ny)) continue;
+#if SL_CARRY_ROUTE
+                if (g_exit_corridor[ny][nx]) { SLF(64); continue; } /* 출구 외길로는 생존 보장을 하지 않는다(A* 로 넘긴다) */
+#endif
                 if (turn == 1 && other_player_at(s, me, nx, ny)) continue;
                 for (e = 0; e < PLAYER_COUNT; ++e)
-                    if (reach[e][ny][nx] <= turn - 1 && reach[e][ny][nx] <= SAFE_PATH_HORIZON) { ++hits; break; }
+                    if (reach[e][ny][nx] <= turn - 1 && reach[e][ny][nx] <= (budget == MAX_HP - 1 && manhattan(start.x, start.y, s->exit.x, s->exit.y) <= 3 ? 0 : SAFE_PATH_HORIZON)) { ++hits; break; }
                 if (hits > budget) continue;
                 if (s->terrain[ny][nx] == 'E') { if (goal_dir < 0) goal_dir = turn == 1 ? d : first[cur][y][x][h]; continue; }
                 if (seen[nxt][ny][nx][hits]) continue;
@@ -934,6 +1036,9 @@ static void stall_update(const Snapshot *s, const char *state_path)
 #if CARRIER_APPROACH || HARMLESS
     g_ab_loaded = 0;
 #endif
+#if SL_GUARD_CLEAR
+    g_gd_turn = -1;
+#endif
     if (_snprintf_s(g_memo_path, sizeof(g_memo_path), _TRUNCATE, "%s" MEMO_SUFFIX, state_path) < 0) {
         g_memo_path[0] = 0;
         g_stall_level = STALL_NONE; g_slack = MM_SLACK;
@@ -962,6 +1067,9 @@ static void stall_update(const Snapshot *s, const char *state_path)
         else if (s->turn >= CLOCK_BREAK_TURN && g_stall_level == STALL_NONE) g_stall_level = STALL_BREAK;
         g_clock_risk = s->turn >= CLOCK_RISK_TURN;
     }
+#endif
+#if SL_NO_DIRECT_HP1
+    if (g_stall_level == STALL_DIRECT && s->players[s->self].hp == 1) { g_stall_level = STALL_BREAK; SLF(32); }
 #endif
     g_slack = (g_stall_level != STALL_NONE || g_clock_risk) && s->players[s->self].hp == MAX_HP ? STALL_BREAK_SLACK : MM_SLACK;
     memo.turn = s->turn; memo.ranked = ranked;
@@ -1284,6 +1392,84 @@ static int lone_duel(Turn *t)
     return best_dir >= 0 ? COMMAND_DROP_UP + best_dir : -1;
 }
 
+#if SL_GUARD_CLEAR
+/* 출구를 칠 수 있는 칸(출구 체비쇼프 1)에 선 열쇠 없는 적 */
+static int on_exit_guard_cell(const Snapshot *s, int j)
+{
+    return j != s->self && j != s->key_owner && is_active(s, j) &&
+           abs(s->players[j].pos.x - s->exit.x) <= 1 && abs(s->players[j].pos.y - s->exit.y) <= 1;
+}
+
+/* 붙지 않을 지킴이: 충전이 우리 이상. H(SL_LATE_CLEAR): 아무도 못 나간 채 LATE_CLEAR_TURN 이 지나면 우리보다 많을 때만 */
+static int guard_too_strong(const Snapshot *s, int j)
+{
+    int late = 0;
+#if SL_LATE_CLEAR
+    int i;
+    late = s->turn >= LATE_CLEAR_TURN;
+    for (i = 0; i < PLAYER_COUNT; ++i) if (s->players[i].rank) late = 0;
+#endif
+    if (late && g_charge[j] == g_charge[s->self]) SLF(128);
+    return g_charge[j] + 1 - late > g_charge[s->self];
+}
+
+/* 지킴이 연속 턴 수 갱신(메모 꼬리 GD 가 바로 지난 턴 것일 때만 이어 센다) */
+static void guard_update(const Snapshot *s)
+{
+    int j;
+    for (j = 0; j < PLAYER_COUNT; ++j)
+        g_gd[j] = on_exit_guard_cell(s, j) ? (g_gd_turn == s->turn - 1 ? g_gd[j] + 1 : 1) : 0;
+}
+
+/* 우리 HP 2·열쇠 없음, 오래 선 지킴이 중 충전이 우리보다 낮은 가장 가까운 적을 쫓는다(청소 장치를 그대로 쓴다) */
+static void decide_guard_clear(Turn *t)
+{
+    const Snapshot *s = t->s;
+    int j, best = UNREACHABLE;
+    if (t->clean && t->chase_target >= 0 && s->key_owner < 0 && on_exit_guard_cell(s, t->chase_target) &&
+        guard_too_strong(s, t->chase_target)) { /* 청소가 맞받아칠 지킴이를 쫓으면 청소를 끈다 */
+        add_threat_area(s, s->players[t->chase_target].pos.x, s->players[t->chase_target].pos.y, +1, t->danger);
+        t->clean = 0; t->chase_target = -1;
+    }
+    if (t->clean || t->carrier || t->hp != MAX_HP) return;
+    for (j = 0; j < PLAYER_COUNT; ++j) {
+        const int d = manhattan(s->players[j].pos.x, s->players[j].pos.y, t->pos.x, t->pos.y);
+        if (!on_exit_guard_cell(s, j) || g_gd[j] < GUARD_LONG_TURNS || guard_too_strong(s, j) || d >= best) continue;
+        best = d; t->chase_target = j;
+    }
+    if (t->chase_target < 0) return;
+    t->clean = t->guard_clear = 1; SLF(2);
+    add_threat_area(s, s->players[t->chase_target].pos.x, s->players[t->chase_target].pos.y, -1, t->danger);
+}
+#endif
+
+#if SL_KEY_HOLD
+/* 바닥 열쇠가 막다른 칸(바닥 이웃 1개 이하)이고, 열쇠→출구 최단 길 첫 HOLD_PATH_STEPS 칸 옆(체비쇼프 1)에 무장 적이 2명 이상이면
+   그 길 밖 칸(HOLD_PATH_STEPS+2 번째)을 out 에 주고 1 */
+static int key_hold(const Turn *t, int *ox, int *oy)
+{
+    const Snapshot *s = t->s;
+    int x = s->key.x, y = s->key.y, d, j, k, n = 0, px[HOLD_PATH_STEPS + 3], py[HOLD_PATH_STEPS + 3];
+    if (s->key_owner >= 0) return 0;
+    for (d = 0; d < DIR_COUNT; ++d) n += is_floor(s, x + DX[d], y + DY[d]);
+    if (n > 1 || t->dist_exit[y][x] >= UNREACHABLE) return 0;
+    for (k = 1; k <= HOLD_PATH_STEPS + 2; ++k) {
+        for (d = 0; d < DIR_COUNT; ++d)
+            if (is_floor(s, x + DX[d], y + DY[d]) && t->dist_exit[y + DY[d]][x + DX[d]] == t->dist_exit[y][x] - 1) break;
+        if (d == DIR_COUNT) return 0; /* 출구에 너무 가깝다 */
+        px[k] = x += DX[d]; py[k] = y += DY[d];
+    }
+    for (n = 0, j = 0; j < PLAYER_COUNT; ++j) {
+        if (j == t->me || !is_active(s, j) || !is_armed(j)) continue;
+        for (k = 1; k <= HOLD_PATH_STEPS; ++k)
+            if (abs(s->players[j].pos.x - px[k]) <= 1 && abs(s->players[j].pos.y - py[k]) <= 1) { ++n; break; }
+    }
+    if (n < HOLD_MIN_ENEMIES) return 0;
+    *ox = px[HOLD_PATH_STEPS + 2]; *oy = py[HOLD_PATH_STEPS + 2];
+    return 1;
+}
+#endif
+
 /* --- 이번 턴 목표 칸 --- */
 
 /* 열쇠 기준점(들었으면 출구, 바닥이면 열쇠, 남이 들었으면 소유자)·나·출구에서의 거리표 */
@@ -1372,11 +1558,37 @@ static int find_intercept_cell(const Turn *t, Position owner, int owner_exit_dis
     return found;
 }
 
-/* 남이 열쇠를 들었다: 접근 칸·출구 협공 칸 → 제때 닿는 경비 자리 → 예측 경로 요격 → 경비 자리 → 소유자 직접 */
+#if SL_AMBUSH
+/* 외길 매복: 소유자가 쓸 출구 접근 칸이 1칸 길목(출구 말고 바닥 이웃 1개)이고 우리가 먼저 닿으면 그 칸. 소유자는 못 치므로
+   길목에 서면 막고, 들어오는 칸을 부채꼴로 친다(점수표 score_attack). 충전 2 미만·길목 옆 무장 적이면 0 */
+static int find_ambush_cell(const Turn *t, int *tx, int *ty)
+{
+    const Snapshot *s = t->s;
+    int d, q, j, ax = -1, ay = -1, a_dist = UNREACHABLE;
+    if (g_charge[t->me] < AMBUSH_MIN_CHARGE) return 0;
+    for (d = 0; d < DIR_COUNT; ++d) {
+        const int nx = s->exit.x + DX[d], ny = s->exit.y + DY[d];
+        if (is_floor(s, nx, ny) && t->dist_key[ny][nx] < a_dist) { a_dist = t->dist_key[ny][nx]; ax = nx; ay = ny; }
+    }
+    if (ax < 0 || a_dist < 1 || a_dist >= UNREACHABLE || t->dist_me[ay][ax] >= a_dist) return 0;
+    for (q = 0, d = 0; d < DIR_COUNT; ++d) q += is_floor(s, ax + DX[d], ay + DY[d]);
+    if (q != 1) return 0;
+    for (j = 0; j < PLAYER_COUNT; ++j)
+        if (j != t->me && j != s->key_owner && is_active(s, j) && is_armed(j) &&
+            abs(s->players[j].pos.x - ax) <= AMBUSH_GUARD_RANGE && abs(s->players[j].pos.y - ay) <= AMBUSH_GUARD_RANGE) return 0;
+    *tx = ax; *ty = ay;
+    return 1;
+}
+#endif
+
+/* 남이 열쇠를 들었다: (외길 매복) → 접근 칸·출구 협공 칸 → 제때 닿는 경비 자리 → 예측 경로 요격 → 경비 자리 → 소유자 직접 */
 static void target_against_owner(Turn *t, int has_guard, int gx, int gy)
 {
     const Position owner = t->s->players[t->s->key_owner].pos;
     const int owner_exit_dist = t->dist_exit[owner.y][owner.x];
+#if SL_AMBUSH
+    if (find_ambush_cell(t, &t->tx, &t->ty)) { SLF(1); return; }
+#endif
     if (find_flank_cell(t, &t->tx, &t->ty)) return;
     if (has_guard && t->dist_me[gy][gx] <= owner_exit_dist - 2) { t->tx = gx; t->ty = gy; return; }
     if (find_intercept_cell(t, owner, owner_exit_dist, &t->tx, &t->ty)) return;
@@ -1416,11 +1628,35 @@ static void choose_target(Turn *t)
         t->tx = s->key.x; t->ty = s->key.y;
         /* 게임이 길어질수록 여유를 늘려 적극적으로 줍는다. 고착 깨기 중에는 경비하지 않는다 */
         if (my_dist > enemy_min + s->turn / LATE_TURNS_PER_MARGIN && has_guard && g_stall_level == STALL_NONE) { t->tx = gx; t->ty = gy; }
+#if SL_KEY_HOLD
+        { int hx, hy; if ((t->hold = key_hold(t, &hx, &hy)) != 0) { t->tx = hx; t->ty = hy; SLF(4); } }
+        if (t->hold && t->clean && !t->guard_clear) { /* 보류 중에는 주머니 안 적을 쫓아 들어가지 않는다 */
+            if (t->chase_target >= 0) add_threat_area(s, s->players[t->chase_target].pos.x, s->players[t->chase_target].pos.y, +1, t->danger);
+            t->clean = 0; t->chase_target = -1;
+        }
+#endif
     } else target_against_owner(t, has_guard, gx, gy);
     if (t->clean) target_for_clean(t);
+#if SL_GUARD_CLEAR
+    if (t->guard_clear) { t->tx = s->players[t->chase_target].pos.x; t->ty = s->players[t->chase_target].pos.y; }
+#endif
 }
 
 /* --- 경로 비용과 점수표 --- */
+
+#if SL_EXIT_WAIT
+/* HP 1 소유자에게 출구 칸이 이번 턴 맞을 수 있는 칸인가(출구 체비쇼프 1 에 무장 적). 코어는 사망을 탈출보다 먼저 판정한다 */
+static int exit_guarded(const Turn *t)
+{
+    const Snapshot *s = t->s;
+    int j;
+    if (t->hp != 1) return 0;
+    for (j = 0; j < PLAYER_COUNT; ++j)
+        if (j != t->me && is_active(t->s, j) && is_armed(j) &&
+            abs(s->players[j].pos.x - s->exit.x) <= 1 && abs(s->players[j].pos.y - s->exit.y) <= 1) { SLF(8); return 1; }
+    return 0;
+}
+#endif
 
 /* 열쇠를 들고 출구 옆이면 바로 들어간다. HP 1이고 출구 칸이 공격 범위면 맞아 죽을 수 있지만(사망 판정이 승리보다 먼저)
    위험 때 멈추면 시뮬 승률이 더 낮았다(73.1% → 72.0%) */
@@ -1429,6 +1665,9 @@ static int exit_entry_move(const Turn *t)
     const Snapshot *s = t->s;
     int d;
     if (!t->carrier) return -1;
+#if SL_EXIT_WAIT
+    if (exit_guarded(t)) return -1;
+#endif
     for (d = 0; d < DIR_COUNT; ++d) {
         const int nx = t->pos.x + DX[d], ny = t->pos.y + DY[d];
         if (walkable(s, nx, ny, 1) && s->terrain[ny][nx] == 'E' && !other_player_at(s, t->me, nx, ny)) return d;
@@ -1457,6 +1696,9 @@ static int score_move(const Turn *t, int nx, int ny)
     const Snapshot *s = t->s;
     int j, crowd = 0, score = 0;
     if (!walkable(s, nx, ny, t->carrier)) return NO_SCORE;
+#if SL_EXIT_WAIT
+    if (s->terrain[ny][nx] == 'E' && exit_guarded(t)) return NO_SCORE;
+#endif
     for (j = 0; j < PLAYER_COUNT; ++j) {
         if (j == t->me || s->players[j].hp <= 0) continue;
         if (s->players[j].pos.x == nx && s->players[j].pos.y == ny) return NO_SCORE; /* 남이 서 있는 칸 */
@@ -1476,6 +1718,9 @@ static int score_pick(const Turn *t, int dir)
     const Snapshot *s = t->s;
     int j, contest = 0;
     if (t->finish) return NO_SCORE;
+#if SL_KEY_HOLD
+    if (t->hold) return NO_SCORE;
+#endif
     if (s->key_owner != -1 || t->pos.x + DX[dir] != s->key.x || t->pos.y + DY[dir] != s->key.y) return NO_SCORE;
     for (j = 0; j < PLAYER_COUNT; ++j) {
         int dist;
@@ -1497,6 +1742,9 @@ static int score_attack(const Turn *t, int dir, int *hits_owner)
         int px[5], py[5], n = 0, covered = 0, weight_sum = 0, value;
         if (j == t->me || s->players[j].hp <= 0) continue;
         if (abs(e.x - t->pos.x) > ATTACK_CONSIDER_RANGE || abs(e.y - t->pos.y) > ATTACK_CONSIDER_RANGE) continue;
+#if SL_GUARD_CLEAR
+        if (on_exit_guard_cell(s, j) && guard_too_strong(s, j)) { SLF(2); continue; } /* 맞받아칠 충전이 같거나 많은 지킴이와는 맞바꾸지 않는다 */
+#endif
         px[n] = e.x; py[n++] = e.y;
         for (d = 0; d < DIR_COUNT; ++d) {
             const int ex = e.x + DX[d], ey = e.y + DY[d];
@@ -1555,6 +1803,24 @@ static int score_actions(const Turn *t, int scores[ACTION_COUNT])
     return best;
 }
 
+#if SL_SAT2
+/* 행동 k 뒤 우리 칸을 이번 턴 칠 수 있는 적(무장, 체비쇼프 1) + 이동이면 그 칸으로 들어올 수 있는 적(맨해튼 1, 같은 칸 충돌) 수.
+   충전 크기는 안 센다: 충전 1 적은 공격 대신 다가와 충돌시키는 일이 많았다(장면 E4) */
+static int threats_at(const Turn *t, int k)
+{
+    const Snapshot *s = t->s;
+    const int moved = kind_of(k) == KIND_MOVE;
+    const int x = t->pos.x + (moved ? DX[dir_of(k)] : 0), y = t->pos.y + (moved ? DY[dir_of(k)] : 0);
+    int j, n = 0;
+    for (j = 0; j < PLAYER_COUNT; ++j) {
+        const Position e = s->players[j].pos;
+        if (j == t->me || !is_active(s, j)) continue;
+        if ((j != s->key_owner && is_armed(j) && abs(e.x - x) <= 1 && abs(e.y - y) <= 1) || (moved && manhattan(e.x, e.y, x, y) == 1)) ++n;
+    }
+    return n;
+}
+#endif
+
 /* 미니맥스 거르기: 최선 값보다 g_slack 넘게 나쁜 행동(맞아 죽거나 열쇠를 뺏기는 수)을 빼고 점수표 1등 */
 static int minimax_filter(const Turn *t, const int scores[ACTION_COUNT], int best)
 {
@@ -1563,6 +1829,21 @@ static int minimax_filter(const Turn *t, const int scores[ACTION_COUNT], int bes
     for (k = 0; k < ACTION_COUNT; ++k) if (scores[k] > NO_SCORE && values[k] > vmax) vmax = values[k];
     for (k = 0; k < ACTION_COUNT; ++k)
         if (scores[k] > NO_SCORE && values[k] >= vmax - g_slack && scores[k] > filtered_score) { filtered_score = scores[k]; filtered = k; }
+#if SL_SAT2
+    if (vmax <= -EVAL_DEATH) { SLF(16); /* 포화: 최악 가정으로는 못 가른다 */
+        int fewest = PLAYER_COUNT + 1;
+        for (k = 0; k < ACTION_COUNT; ++k) {
+            int n;
+            if (scores[k] <= NO_SCORE) continue;
+            n = threats_at(t, k);
+            if (n < fewest || (n == fewest && scores[k] > filtered_score)) { fewest = n; filtered_score = scores[k]; filtered = k; }
+        }
+    }
+#endif
+#ifdef SL_DEBUG /* 장면 루프 디버그: 목표·점수표·미니맥스 값 */
+    printf("  target(%d,%d) stall%d clean%d\n", t->tx, t->ty, g_stall_level, t->clean);
+    for (k = 0; k < ACTION_COUNT; ++k) if (scores[k] > NO_SCORE) printf("  act%-2d score %6d mm %8d\n", k, scores[k], values[k]);
+#endif
     return filtered >= 0 ? filtered : best;
 }
 
@@ -1588,7 +1869,7 @@ static void init_turn(Turn *t, const Snapshot *s)
     t->carrier = s->key_owner == t->me;
     t->alive_enemies = 0;
     for (i = 0; i < PLAYER_COUNT; ++i) if (i != t->me && s->players[i].hp > 0) ++t->alive_enemies;
-    t->clean = 0; t->chase_target = -1; t->finish = 0;
+    t->clean = 0; t->chase_target = -1; t->finish = 0; t->guard_clear = 0; t->hold = 0;
     t->tx = t->pos.x; t->ty = t->pos.y;
 }
 
@@ -1616,6 +1897,9 @@ static Command choose_command(const Snapshot *s)
 
     build_danger_map(&t);
     decide_clean_persona(&t);
+#if SL_GUARD_CLEAR
+    decide_guard_clear(&t);
+#endif
     if ((command = lone_duel(&t)) >= 0) return (Command)command;
 
     build_distance_maps(&t);
@@ -1645,12 +1929,21 @@ Command player0_choose_command(const char *state_path)
     int read_ok, i;
     Command command;
     timer_start();
+#if SL_LOG
+    g_slf = 0;
+#endif
     if (fopen_s(&file, state_path, "r") != 0) return COMMAND_ATTACK_UP; /* 상태를 못 읽으면 판단할 근거가 없다(기존 동작 유지) */
     read_ok = snapshot_read(file, &snapshot);
     fclose(file);
     if (!read_ok) return COMMAND_ATTACK_UP;
     for (i = 0; i < PLAYER_COUNT; ++i) g_charge[i] = snapshot.players[i].attack_charge;
+#if SL_CARRY_ROUTE
+    mark_exit_corridors(&snapshot);
+#endif
     stall_update(&snapshot, state_path);
+#if SL_GUARD_CLEAR
+    guard_update(&snapshot);
+#endif
 #if CARRIER_APPROACH || HARMLESS
     if (g_memo_path[0]) ab_update(&snapshot);
 #endif
@@ -1659,5 +1952,10 @@ Command player0_choose_command(const char *state_path)
 #endif
     command = choose_command(&snapshot);
     if (g_memo_path[0]) memo_save(g_memo_path, &g_memo);
+#if SL_LOG
+    { char lp[1100]; FILE *lf;
+      if (_snprintf_s(lp, sizeof(lp), _TRUNCATE, "%s.sl", state_path) >= 0 && fopen_s(&lf, lp, "a") == 0) {
+          fprintf(lf, "T %d ms %.0f f %u\n", snapshot.turn, elapsed_ms(), g_slf); fclose(lf); } }
+#endif
     return command;
 }
